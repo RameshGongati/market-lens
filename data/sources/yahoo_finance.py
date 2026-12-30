@@ -14,6 +14,18 @@ from utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+def _is_supported_index_ticker(symbol: str) -> bool:
+    """Return whether *symbol* is one of the dashboard's chartable indices.
+
+    Yahoo reports zero volume for index intraday bars. Equity history retains
+    its existing volume filter, but these supported index tickers must keep
+    those valid OHLC bars so the 15m/60m/75m chart controls can work.
+    """
+    from data.market_indices import INDEX_NAME_BY_TICKER
+
+    return symbol in INDEX_NAME_BY_TICKER
+
+
 def _intraday_close(symbol: str, bar_date) -> float | None:
     """Last intraday close for *symbol* on *bar_date*, or None.
 
@@ -35,6 +47,71 @@ def _intraday_close(symbol: str, bar_date) -> float | None:
     except Exception as exc:  # noqa: BLE001 — a failed repair must not fail the fetch
         logger.warning("Intraday fallback failed for %s: %s", symbol, exc)
         return None
+
+
+# Below this many daily rows the series is effectively absent — true only for
+# symbols Yahoo listed recently (the long-form NSE index symbols carry years
+# of hourly history but began their daily series in 2026-08). Real equities
+# always clear it, so the synthesis fallback never fires for them.
+_SYNTH_MIN_DAILY_ROWS = 20
+_SYNTH_MIN_HOURLY_ROWS = 100
+
+
+def synthesize_daily_from_hourly(symbol: str) -> pd.DataFrame | None:
+    """Daily OHLCV resampled from Yahoo's 60-minute bars, or None.
+
+    Yahoo caps hourly history at ~730 days, so the synthesized series spans
+    up to two years. Sessions are grouped by exchange-local calendar date
+    (the intraday index is tz-aware IST for NSE/BSE symbols). Zero volume is
+    preserved — an index reports no traded volume (Gotcha 15's principle),
+    so the caller must not pass the result through a volume>0 filter.
+    """
+    try:
+        hourly = yf.Ticker(symbol).history(
+            period="730d", interval="60m", auto_adjust=False,
+        )
+    except Exception as exc:  # noqa: BLE001 — synthesis is best-effort
+        logger.warning("Hourly fetch for daily synthesis failed for %s: %s",
+                       symbol, exc)
+        return None
+    if hourly is None or len(hourly) < _SYNTH_MIN_HOURLY_ROWS:
+        return None
+    hourly = hourly[["Open", "High", "Low", "Close", "Volume"]]
+    daily = hourly.groupby(hourly.index.date).agg(
+        Open=("Open", "first"),
+        High=("High", "max"),
+        Low=("Low", "min"),
+        Close=("Close", "last"),
+        Volume=("Volume", "sum"),
+    )
+    tz = getattr(hourly.index, "tz", None)
+    idx = pd.DatetimeIndex(pd.to_datetime(daily.index))
+    daily.index = idx.tz_localize(tz) if tz is not None else idx
+    return daily
+
+
+def fetch_latest_daily_display_bar(symbol: str) -> pd.DataFrame:
+    """Return Yahoo's latest valid daily OHLCV row without volume filtering.
+
+    Index providers commonly publish a valid in-progress daily candle with
+    zero volume. ``fetch_history`` deliberately filters those rows before
+    analysis because a forming candle must not move production zone logic.
+    The detail chart can use this tiny, display-only frame to show today's
+    index candle while retaining the completed analysis frame underneath.
+    """
+    columns = ["Open", "High", "Low", "Close", "Volume"]
+    try:
+        raw = yf.Ticker(symbol).history(
+            period="5d", interval="1d", auto_adjust=False,
+        )
+        if raw is None or raw.empty:
+            return pd.DataFrame(columns=columns)
+        frame = raw.reindex(columns=columns)
+        frame = drop_incomplete_bars(frame)
+        return frame.tail(1)
+    except Exception as exc:  # noqa: BLE001 — display enrichment is optional
+        logger.debug("Latest daily display bar unavailable for %s: %s", symbol, exc)
+        return pd.DataFrame(columns=columns)
 
 
 def _repair_last_bar(df: pd.DataFrame, symbol: str) -> pd.DataFrame:
@@ -200,9 +277,24 @@ class YahooFinanceSource(DataSource):
             )
             if df.empty:
                 logger.warning("No history returned for %s", symbol)
+            # Rows Yahoo actually served, before any filtering: the newborn-
+            # series synthesis below must distinguish "few bars exist" from
+            # "the fetch failed/rate-limited" — firing an extra hourly request
+            # per FAILED symbol slowed whole scans down exactly when Yahoo
+            # was already throttling.
+            raw_daily_rows = len(df)
             # Drop the "Adj Close" column added when auto_adjust=False
             df = df[["Open", "High", "Low", "Close", "Volume"]]
-            if interval not in ("1wk", "1mo"):
+            # Index providers publish valid intraday OHLC bars with zero
+            # volume. Preserve those bars only for the supported option-index
+            # tickers. Daily index data keeps the existing filter so a forming
+            # daily candle cannot enter production zone analysis.
+            if (
+                interval not in ("1wk", "1mo")
+                and not (
+                    interval != "1d" and _is_supported_index_ticker(symbol)
+                )
+            ):
                 df = df[df["Volume"].fillna(0) > 0]
             # Repair before dropping: a bar Yahoo left unfinished can often
             # be completed from NSE's own end-of-day file, and completing it
@@ -219,6 +311,19 @@ class YahooFinanceSource(DataSource):
             # rebuilt from the bhavcopy.
             if interval == "1d":
                 df = fill_missing_sessions(df, symbol)
+                # A near-empty daily series with deep hourly history means the
+                # daily listing is newborn (long-form NSE index symbols) — a
+                # resampled series beats one lone candle. Placed after the
+                # volume>0 filter above deliberately: indices trade no volume,
+                # so the synthesized frame must not pass through it.
+                if 0 < raw_daily_rows and len(df) < _SYNTH_MIN_DAILY_ROWS:
+                    synthesized = synthesize_daily_from_hourly(symbol)
+                    if synthesized is not None and len(synthesized) > len(df):
+                        logger.info(
+                            "Daily history for %s synthesized from 60m bars "
+                            "(%d sessions)", symbol, len(synthesized),
+                        )
+                        return drop_incomplete_bars(synthesized)
             return df
         except Exception as exc:
             logger.error("YahooFinance fetch_history failed for %s: %s", symbol, exc)

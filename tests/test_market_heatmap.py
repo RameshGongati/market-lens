@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+import pandas as pd
+
 from data import market_heatmap as mh
 
 
@@ -31,6 +33,121 @@ def test_symbols_for_watchlist_reads_predefined_watchlist(monkeypatch) -> None:
     )
 
     assert mh.symbols_for_watchlist("F&O Stocks") == ["AAA", "BBB"]
+
+
+def test_unavailable_yahoo_sector_indices_are_not_requested() -> None:
+    assert "oilgas" not in mh._GROUP_TICKERS
+    assert "healthcare" not in mh._GROUP_TICKERS
+
+
+def test_fno_watchlist_excludes_non_equity_fpi_index_label() -> None:
+    fno = next(item for item in mh.predefined_watchlists()
+               if item.get("name") == "F&O Stocks")
+    assert "NIFTYFPI" not in fno["symbols"]
+
+
+def test_stale_yahoo_daily_symbol_detects_missing_prior_session() -> None:
+    dates = {
+        "DIXON": (pd.Timestamp("2026-08-20"), pd.Timestamp("2026-08-19")),
+        "PAGEIND": (pd.Timestamp("2026-08-20"), pd.Timestamp("2026-08-18")),
+        "RELIANCE": (pd.Timestamp("2026-08-20"), pd.Timestamp("2026-08-19")),
+    }
+
+    assert mh._stale_yahoo_daily_symbols(dates) == {"PAGEIND"}
+
+
+def test_stale_yahoo_daily_symbol_allows_market_wide_holiday_gap() -> None:
+    dates = {
+        "DIXON": (pd.Timestamp("2026-08-20"), pd.Timestamp("2026-08-18")),
+        "PAGEIND": (pd.Timestamp("2026-08-20"), pd.Timestamp("2026-08-18")),
+        "RELIANCE": (pd.Timestamp("2026-08-20"), pd.Timestamp("2026-08-18")),
+    }
+
+    assert mh._stale_yahoo_daily_symbols(dates) == set()
+
+
+def test_mover_yahoo_daily_symbols_selects_top_gainers_and_losers() -> None:
+    quotes = {
+        "AAA": {"ok": True, "change_pct": 4.0},
+        "BBB": {"ok": True, "change_pct": 1.0},
+        "CCC": {"ok": True, "change_pct": -3.0},
+        "DDD": {"ok": True, "change_pct": -0.5},
+        "EEE": {"ok": True, "change_pct": 0.0},
+        "FFF": {"ok": False, "change_pct": 9.0},
+    }
+
+    assert mh._mover_yahoo_daily_symbols(quotes, limit_per_side=1) == {"AAA", "CCC"}
+
+
+def test_repair_yahoo_quotes_prefers_nse_live_quote(monkeypatch) -> None:
+    quotes = {
+        "PAYTM": {
+            "symbol": "PAYTM",
+            "price": 1000.0,
+            "change": 30.0,
+            "change_pct": 3.0,
+            "volume": 100,
+            "ok": True,
+            "error": "",
+        }
+    }
+
+    monkeypatch.setattr(mh, "_create_nse_quote_session", lambda: object())
+    monkeypatch.setattr(
+        mh,
+        "_fetch_nse_equity_quote",
+        lambda symbol, session: mh._quote_from_price_prev(
+            symbol,
+            940.0,
+            1000.0,
+            volume=200,
+            source="nse",
+        ),
+    )
+
+    mh._repair_yahoo_quotes(
+        quotes,
+        {"PAYTM": "PAYTM.NS"},
+        {"PAYTM": "mover validation"},
+        yf=object(),
+    )
+
+    assert quotes["PAYTM"]["price"] == 940.0
+    assert quotes["PAYTM"]["change_pct"] == -6.0
+    assert quotes["PAYTM"]["source"] == "nse"
+
+
+def test_intraday_batch_completes_missing_closes_in_one_call() -> None:
+    calls: list[tuple[str, str]] = []
+
+    class _FakeYF:
+        @staticmethod
+        def download(tickers: str, period: str, interval: str, **_kw) -> pd.DataFrame:
+            calls.append((interval, tickers))
+            idx = pd.date_range("2026-09-01 09:15", periods=3, freq="5min")
+            if interval == "5m":
+                cols = pd.MultiIndex.from_product([["AAA.NS"], ["Close", "Volume"]])
+                return pd.DataFrame(
+                    [[100.0, 10], [101.0, 10], [102.0, 10]], index=idx, columns=cols)
+            # The 15m retry serves only what the 5m batch missed.
+            cols = pd.MultiIndex.from_product([["BBB.NS"], ["Close", "Volume"]])
+            return pd.DataFrame(
+                [[50.0, 5], [49.0, 5], [48.5, 5]], index=idx, columns=cols)
+
+    got = mh._fetch_yahoo_intraday_quotes_batch(
+        _FakeYF,
+        {"AAA": (100.0, 111), "BBB": (50.0, 222)},
+        {"AAA": "AAA.NS", "BBB": "BBB.NS"},
+    )
+
+    assert got["AAA"]["price"] == 102.0 and got["AAA"]["change_pct"] == 2.0
+    assert got["AAA"]["source"] == "yahoo_intraday"
+    assert got["AAA"]["volume"] == 30            # intraday volume summed
+    assert got["BBB"]["price"] == 48.5 and got["BBB"]["change_pct"] == -3.0
+    # One batched request per interval — and the retry asked ONLY for the
+    # symbol the first batch missed, never re-fetching resolved ones.
+    assert [interval for interval, _ in calls] == ["5m", "15m"]
+    assert calls[1][1] == "BBB.NS"
 
 
 def test_group_tiles_use_basket_fallback_and_setup_counts(monkeypatch) -> None:

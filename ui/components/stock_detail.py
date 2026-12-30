@@ -2,7 +2,7 @@
 
 import html
 import math
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 import pandas as pd
@@ -21,7 +21,8 @@ from data.manager import (
     default_interval_label,
     fetch_by_interval,
 )
-from data.market_indices import market_bias
+from data.market_indices import INDEX_NAME_BY_TICKER, market_bias
+from data.sources.yahoo_finance import fetch_latest_daily_display_bar
 from storage.database import (
     compare_analysis_results,
     delete_note,
@@ -163,13 +164,64 @@ _INTERVAL_LABELS: list[str] = list(INTERVAL_OPTIONS.keys())
 
 
 def _source_symbol(symbol: str, exchange: str, source_name: str) -> str:
-    """Format a chart fetch symbol for the selected data source."""
+    """Format a chart fetch symbol for the selected data source.
+
+    Index tickers arrive already fully qualified (``^NSEI``, ``BSE-BANK.BO``)
+    from the dashboard's index-tile deep links; suffixing those would produce
+    ``^NSEI.NS``, which Yahoo does not recognise. Keep in step with
+    ``dashboard._make_symbol`` — they are separate code paths (Gotcha 10).
+    """
     if source_name == "Yahoo Finance":
+        if symbol.startswith("^") or symbol.upper().endswith((".NS", ".BO")):
+            return symbol
         suffix = ".NS" if exchange.upper() == "NSE" else ".BO"
         return f"{symbol}{suffix}"
     if source_name == "TradingView":
         return f"{exchange.upper()}:{symbol}"
     return symbol
+
+
+def _normalise_live_quote(quote: dict[str, Any]) -> dict[str, float] | None:
+    """Return display-safe live quote values, or ``None`` when unavailable."""
+    try:
+        price = float(quote.get("current_price", 0.0) or 0.0)
+        change = float(quote.get("change", 0.0) or 0.0)
+        change_pct = float(quote.get("change_pct", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return None
+
+    if not math.isfinite(price) or price <= 0:
+        return None
+    if not math.isfinite(change) or not math.isfinite(change_pct):
+        return None
+    return {"price": price, "change": change, "change_pct": change_pct}
+
+
+def _live_header_quote(
+    symbol: str,
+    exchange: str,
+    source_name: str,
+    credentials: dict[str, str],
+) -> dict[str, float] | None:
+    """Fetch a short-lived quote for the detail header without changing a scan."""
+    cache_key = f"stock_detail_header_quote_{source_name}_{exchange}_{symbol}"
+    cached = st.session_state.get(cache_key)
+    now = datetime.now()
+    if cached and (now - cached["fetched_at"]).total_seconds() < 30:
+        return cached["quote"]
+
+    try:
+        manager = build_source_manager(source_name, credentials)
+        quote = _normalise_live_quote(
+            manager.get_quote(_source_symbol(symbol, exchange, source_name))
+        )
+    except Exception as exc:
+        logger.warning("Could not refresh detail quote for %s: %s", symbol, exc)
+        return None
+
+    if quote is not None:
+        st.session_state[cache_key] = {"fetched_at": now, "quote": quote}
+    return quote
 
 
 def _make_analyser_for_chart(primary_strategy: str):
@@ -212,10 +264,21 @@ def render_stock_detail(
         result: Analysis result dict from the analysis module.
         stock_id: Database stock id for history/notes lookup.
     """
-    _render_detail_header(symbol, exchange, analysis_type, result)
+    source_name = st.session_state.get("selected_data_source", "Yahoo Finance")
+    credentials = st.session_state.get("credentials", {}).get(source_name, {})
+    live_quote = _live_header_quote(symbol, exchange, source_name, credentials)
+    _render_detail_header(symbol, exchange, analysis_type, result, live_quote)
 
     if "error" in result:
-        st.error(result["error"])
+        # The chart panel fetches its own interval frame (Gotcha 11), so a
+        # thin history — Yahoo's newly listed index symbols carry a single
+        # bar — still gets its price chart; only the analysis-driven tabs
+        # need a full result to mean anything.
+        st.warning(
+            f"{result['error']} Showing the price history the source has — "
+            "chart overlays and analysis tabs appear once enough bars exist."
+        )
+        _render_chart_panel(symbol, exchange, analysis_type, result)
         return
 
     # Chart is FIRST because st.tabs has no way to preselect a tab — it always
@@ -472,12 +535,21 @@ def _render_chart_panel(
             theme="light",
         )
     elif chart_df is not None and not chart_df.empty:
+        display_df = chart_df
+        display_has_live_index_candle = False
+        if interval_label == "Daily":
+            display_df, display_has_live_index_candle = _index_display_frame(symbol, chart_df)
         # _filter_by_period slices the fetched data for the Period range zoom.
         # Guard: if the slice would be empty (e.g. 1W window on Monthly candles),
         # _filter_by_period already falls back to the full dataset — no extra
         # handling needed here.
-        df_view = _filter_by_period(chart_df, selected_period)
+        df_view = _filter_by_period(display_df, selected_period)
         fig = _build_chart(symbol, df_view, chart_result, analysis_type, chart_type, full_df=chart_df, interval_label=interval_label)
+        _add_gap_signal_overlay(fig, df_view, interval_label)
+        if display_has_live_index_candle:
+            st.caption(
+                "Today's index candle is live display data. Zone analysis uses completed daily candles only."
+            )
         if analysis_type == "Demand/Supply Zones":
             st.caption(
                 "Showing nearest fresh zones (score >= 5). "
@@ -519,7 +591,11 @@ def _market_status_text() -> str:
 
 
 def _render_detail_header(
-    symbol: str, exchange: str, analysis_type: str, result: dict[str, Any],
+    symbol: str,
+    exchange: str,
+    analysis_type: str,
+    result: dict[str, Any],
+    live_quote: dict[str, float] | None = None,
 ) -> None:
     """Symbol, verdict badge, live price and the page actions.
 
@@ -527,10 +603,17 @@ def _render_detail_header(
     ``result["status"]`` — status is "neutral" for most stocks and would put a
     WAIT badge on a page whose chart clearly shows a fresh demand zone.
     """
-    price = result.get("current_price", 0.0) or 0.0
-    change = float(result.get("change", 0.0) or 0.0)
-    change_pct = float(result.get("change_pct", 0.0) or 0.0)
-    company = get_company_name(symbol)
+    price = (live_quote or {}).get("price", result.get("current_price", 0.0)) or 0.0
+    change = float((live_quote or {}).get("change", result.get("change", 0.0)) or 0.0)
+    change_pct = float(
+        (live_quote or {}).get("change_pct", result.get("change_pct", 0.0)) or 0.0
+    )
+    # Index deep links carry the Yahoo ticker as the symbol. Headline the
+    # index NAME (nobody reads ^NSEI as NIFTY 50) and demote the ticker to
+    # the subtitle slot where a stock shows its company name.
+    index_name = INDEX_NAME_BY_TICKER.get(symbol)
+    display_symbol = index_name or symbol
+    company = symbol if index_name else get_company_name(symbol)
 
     zones = [*(result.get("demand_zones") or []),
              *(result.get("supply_zones") or [])]
@@ -549,14 +632,14 @@ def _render_detail_header(
         st.markdown(
             "<div style='font-size:0.78rem;color:#9AA0A8;margin-bottom:2px;'>"
             "Dashboard &nbsp;&rsaquo;&nbsp; Analysis Results &nbsp;&rsaquo;&nbsp; "
-            f"<span style='color:#4A5361;font-weight:600;'>{html.escape(symbol)}"
+            f"<span style='color:#4A5361;font-weight:600;'>{html.escape(display_symbol)}"
             "</span></div>",
             unsafe_allow_html=True,
         )
         st.markdown(
             f"<div style='display:flex;align-items:center;gap:10px;'>"
             f"<span style='font-size:1.75rem;font-weight:800;color:#16233A;"
-            f"letter-spacing:-0.2px;'>{html.escape(symbol)}</span>"
+            f"letter-spacing:-0.2px;'>{html.escape(display_symbol)}</span>"
             f"{bias_pill(action, tone)}</div>"
             f"<div style='font-size:0.86rem;color:#6B7280;margin-top:1px;'>"
             f"{html.escape(company)} &middot; {html.escape(exchange)} &middot; "
@@ -899,9 +982,101 @@ def _filter_by_period(df: pd.DataFrame, period: str) -> pd.DataFrame:
     return sliced if not sliced.empty else df
 
 
+def _append_today_display_bar(
+    completed: pd.DataFrame,
+    candidate: pd.DataFrame,
+    today: date,
+) -> tuple[pd.DataFrame, bool]:
+    """Append a valid, in-progress index candle for drawing only.
+
+    ``completed`` is the frame passed to the analyser and is never mutated.
+    The candidate is accepted only when it is today's candle and today's date
+    is not already present. That prevents duplicate bars after the normal
+    history endpoint has finalised the session.
+    """
+    if completed is None or completed.empty or candidate is None or candidate.empty:
+        return completed, False
+    if not isinstance(completed.index, pd.DatetimeIndex) or not isinstance(candidate.index, pd.DatetimeIndex):
+        return completed, False
+
+    latest = candidate.tail(1)
+    if latest.index[-1].date() != today:
+        return completed, False
+    if latest.index[-1].date() in {stamp.date() for stamp in completed.index}:
+        return completed, False
+    return pd.concat([completed, latest]).sort_index(), True
+
+
+def _index_display_frame(
+    symbol: str,
+    completed: pd.DataFrame,
+) -> tuple[pd.DataFrame, bool]:
+    """Enrich a Daily index chart without letting a forming candle affect analysis."""
+    if symbol not in INDEX_NAME_BY_TICKER:
+        return completed, False
+
+    cache_key = f"index_live_daily_bar_{symbol}"
+    cached = st.session_state.get(cache_key)
+    now = datetime.now()
+    if cached and (now - cached["fetched_at"]).total_seconds() < 30:
+        candidate = cached["bar"]
+    else:
+        candidate = fetch_latest_daily_display_bar(symbol)
+        st.session_state[cache_key] = {"fetched_at": now, "bar": candidate}
+    return _append_today_display_bar(completed, candidate, get_current_ist_time().date())
+
+
 # ---------------------------------------------------------------------------
 # Chart builder
 # ---------------------------------------------------------------------------
+
+def _add_gap_signal_overlay(fig, df_view, interval_label: str) -> None:
+    """Gap-Up Continuation overlay, drawn ONLY when the chart was opened from
+    the Signals page (?sig=gapup) and shows Daily candles.
+
+    Levels are re-derived from the chart's own frame via the production
+    detector (the single source), never passed through the URL — a tampered
+    or stale link can therefore never draw wrong prices.
+    """
+    try:
+        if st.query_params.get("sig") != "gapup" or interval_label != "Daily":
+            return
+        from analysis.gap_signals import detect_gap_up_continuation
+        sigs = detect_gap_up_continuation(df_view)
+        if not sigs:
+            return
+        sig = sigs[-1]
+        levels = _gap_overlay_levels(df_view, sig)
+        if levels is None:
+            return
+        entry_ref, target = levels
+        fig.add_vline(x=sig.date, line_width=1, line_dash="dot",
+                      line_color="#7f7f7f", opacity=0.6)
+        fig.add_hline(y=sig.stop, line_dash="dash", line_color=_CHART_DOWN_COLOR,
+                      line_width=1.6,
+                      annotation_text=f"Stop loss {sig.stop:,.2f}",
+                      annotation_font_size=10)
+        fig.add_hline(y=target, line_dash="dash",
+                      line_color=_CHART_UP_COLOR, line_width=1.6,
+                      annotation_text=f"2R target {target:,.2f}",
+                      annotation_font_size=10)
+        fig.add_annotation(x=sig.date, y=sig.open, text=f"Gap +{sig.gap_pct:.1f}%",
+                           showarrow=True, arrowhead=2, ax=0, ay=-32,
+                           font=dict(size=10))
+    except Exception:
+        # the overlay is decorative; never let it break the chart
+        return
+
+
+def _gap_overlay_levels(df: pd.DataFrame, sig) -> tuple[float, float] | None:
+    """Return the validated next-open entry and 2R target for a chart signal."""
+    from analysis.gap_signals import track_signal
+
+    tracked = track_signal(df, sig)
+    if tracked is None or tracked.entry_price is None or tracked.target is None:
+        return None
+    return tracked.entry_price, tracked.target
+
 
 def _build_chart(
     symbol: str,
@@ -914,18 +1089,20 @@ def _build_chart(
 ) -> go.Figure:
     """Build an interactive Plotly chart with volume subplot and overlays."""
     show_rsi = analysis_type == "Short Term Investment"
+    # Index deep links carry the Yahoo ticker; title the chart by index name.
+    chart_title = INDEX_NAME_BY_TICKER.get(symbol, symbol)
 
     # Row heights: price + volume (+ optional RSI)
     if show_rsi:
         row_heights = [0.55, 0.2, 0.25]
         rows = 3
         specs = [[{"type": "xy"}], [{"type": "xy"}], [{"type": "xy"}]]
-        subplot_titles = (symbol, "Volume", "RSI")
+        subplot_titles = (chart_title, "Volume", "RSI")
     else:
         row_heights = [0.7, 0.3]
         rows = 2
         specs = [[{"type": "xy"}], [{"type": "xy"}]]
-        subplot_titles = (symbol, "Volume")
+        subplot_titles = (chart_title, "Volume")
 
     fig = make_subplots(
         rows=rows,
@@ -1049,8 +1226,7 @@ def _build_chart(
     fig.update_layout(
         **{bottom_xaxis: {"rangeslider": {"visible": True, "thickness": 0.04}}}
     )
-    if interval_label not in ("Weekly", "Monthly"):
-        fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
+    fig.update_xaxes(rangebreaks=_rangebreaks_for_interval(interval_label))
     fig.update_xaxes(
         showgrid=True,
         gridcolor=_CHART_GRID,
@@ -1085,6 +1261,26 @@ def _build_chart(
         fig.update_yaxes(title_text="RSI", row=3, col=1, range=[0, 100])
 
     return fig
+
+
+def _rangebreaks_for_interval(interval_label: str) -> list[dict[str, Any]]:
+    """Hide closed-market time while retaining the real spacing of daily bars."""
+    if interval_label in ("Weekly", "Monthly"):
+        return []
+
+    breaks: list[dict[str, Any]] = [dict(bounds=["sat", "mon"])]
+    overnight_end = {
+        "15m": 9.0,
+        "60m": 8.25,
+        "75m": 8.0,
+    }.get(interval_label)
+    if overnight_end is not None:
+        # NSE/BSE cash sessions run 09:15--15:30 IST. Keep one nominal
+        # candle-width between sessions after compression: Yahoo timestamps
+        # the final 60m bar at 15:15, so removing all the way to 09:15 makes
+        # it overlap the next day's opening candle.
+        breaks.append(dict(bounds=[15.5, overnight_end], pattern="hour"))
+    return breaks
 
 
 # Rule: zone styling — semi-transparent fills (demand=green, supply=red),

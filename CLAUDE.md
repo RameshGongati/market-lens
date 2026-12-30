@@ -12,8 +12,8 @@ A separate **Chart Pattern Scanner** sits alongside the GTF engine — triangles
 - **Storage:** SQLite (`~/.market-lens/market_lens.db`, 7 tables) for watchlists, analysis results, alerts, notes, the last-scan snapshot and the pattern-scan cache; JSON (`~/.market-lens/user_preferences.json`) for preferences
 - **Alerts:** Telegram Bot API, config in `config/alert_config.json` (gitignored — holds the bot token)
 - **Export:** openpyxl (Excel), reportlab (PDF)
-- **Tests:** pytest (481 tests across 22 files)
-- **Dependency note:** `jugaad-data` is installed in the venv but MISSING from `requirements.txt` — a fresh `pip install -r requirements.txt` breaks the Jugaad source
+- **Tests:** pytest (613 tests across 32 files)
+- **Dependency note:** `jugaad-data` is installed in the venv but MISSING from `requirements.txt` — a fresh `pip install -r requirements.txt` breaks the Jugaad source. Research-only deps (matplotlib, mplfinance, python-docx) live in `requirements-research.txt` and are NOT needed to run the app
 
 ## Repo Structure
 
@@ -34,6 +34,9 @@ analysis/
     trend.py                    #   50 SMA clock method (Stage 2)
     enhancers.py                #   EMA 20 confluence (Stage 2)
     fibonacci.py                #   Fibonacci retracement confluence (Stage 3, opt-in)
+  gap_signals.py                # Gap-Up Continuation detector — SINGLE SOURCE shared by the
+                                #   Signals page and the research harness (twice-validated rule;
+                                #   change thresholds only with a fresh validation run)
   pattern_models.py             # PatternMatch / PatternPoint + to_dict/from_dict
   pattern_scanner.py            # Watchlist orchestration, result filters, export rows
   pattern_detectors/            # Chart-pattern engine — SEPARATE from zone_engine
@@ -54,9 +57,15 @@ alerts/
                                 #   (needs a real stock_id, so index/F&O scans never persist)
   inapp.py                      # DEAD CODE — no importers; UI calls storage.database directly
   monitor_control.py            # flock-based status + start/stop for alert_monitor
+  gap_alerts.py                 # Gap-Up Continuation Telegram alerts: EOD confirmed-signal
+                                #   pass (16:00 IST, session-keyed with 2-session catch-up),
+                                #   intraday stop-loss/target touches over gap_registry, and
+                                #   authoritative EOD resolutions. Three-source bar chain:
+                                #   Yahoo daily -> intraday synthesis -> NSE bhavcopy
 alert_monitor.py                # Standalone background monitor (runs outside Streamlit).
                                 #   Hardcodes Yahoo + Short-term (1y/1d); duplicates the
-                                #   zone-proximity math of zone_alert_checker inline
+                                #   zone-proximity math of zone_alert_checker inline.
+                                #   Also hosts the gap-signal passes (alerts/gap_alerts.py)
 config/
   trading_config.py             # Two-axis model: trading types, strategies, enhancers, timeframes
   preferences.py                # JSON persistence with legacy migration; restored at launch (Gotcha 14)
@@ -67,11 +76,28 @@ config/
 data/
   manager.py                    # DataSourceManager, timeframe-aware fetching, intraday fallback
   nse_bhavcopy.py               # NSE end-of-day file; backup close for an unfinished bar
-  market_indices.py             # NIFTY 50 / BANK NIFTY snapshots + 20-EMA market bias
+  market_indices.py             # 8 NSE/BSE option-enabled index snapshots (NIFTY, BANKNIFTY,
+                                #   FINNIFTY, MIDCPNIFTY, NIFTY NEXT 50, FPI 150, SENSEX,
+                                #   BANKEX), fetched concurrently. Yahoo history for sparkline/
+                                #   20-EMA where covered; live NSE all-indices quote overlays the
+                                #   headline level, so no-Yahoo indices degrade to quote-only
+                                #   (ema20=None), never a fake EMA. Market bias = NIFTY vs 20-EMA.
+                                #   NOTE: Yahoo's ^NSMIDCP IS "NIFTY NEXT 50" despite the name —
+                                #   do not "fix" that mapping to a midcap index
+  global_cues.py                # Pre-open global cues for the dashboard card: fetch (never
+                                #   raises) + PURE interpretation quoting the 10y global-influence
+                                #   study's hit rates (research_engine/output/global_influence).
+                                #   Asia's same-morning OPENS are shown, never their prior closes
+                                #   (measured as noise); flags fire only at validated thresholds
   market_heatmap.py             # Heatmap universe: 20 index/sector groups, batched Yahoo quotes,
                                 #   unweighted-basket fallback for patchy sector indices
   nse_indices.py                # Refreshes predefined_watchlists.json from live NSE (writes the
                                 #   TRACKED repo file; does not invalidate helpers' lru_cache)
+  nse_options.py                # Live NSE option chain (jugaad NSELive) — EXPLICIT fetch only,
+                                #   20s thread timeout, IV==0 treated as missing, never raises.
+                                #   NSE's v3 endpoint serves ONE expiry per request (defaulting to
+                                #   the nearest), so the wrapper fetches each listed expiry and
+                                #   merges — a single call LOOKS complete but far months are empty
   earnings_calendar.py          # Results calendar, disk-cached daily (~/.market-lens/earnings)
   sources/base.py               # DataSource ABC + drop_incomplete_bars() + fill_missing_sessions()
   sources/yahoo_finance.py      # Working source; unadjusted prices (auto_adjust=False)
@@ -95,8 +121,14 @@ ui/
                                 #   sidebar UI to set it
   pages/dashboard.py            # Scan engine (run_scan, scan_context) + shared helpers.
                                 #   NOT a page — see Gotcha 22
-  pages/market_overview.py      # Dashboard landing page (market strip, heatmap widget,
-                                #   top opportunities, quick tools)
+  pages/market_overview.py      # Dashboard landing page (global cues card, option-index
+                                #   overview, scan overview, heatmap widget, movers, top
+                                #   opportunities, quick tools).
+                                #   Five panels are preference-gated (Settings > Dashboard
+                                #   Content); disabled panels fetch NOTHING (movers build no
+                                #   quote universe, a hidden cues card makes no Yahoo batch), and
+                                #   Market Bias falls back to a NIFTY-only fetch when the index
+                                #   panel is off. All-NSE movers default OFF (full-universe quote)
   pages/market_heatmap.py       # Full heatmap page: group grid + per-group stock tiles,
                                 #   st.cache_data quotes (15min groups / 5min stocks),
                                 #   scan-setup overlay applied OUTSIDE the cache
@@ -104,13 +136,42 @@ ui/
                                 #   executes the scan and saves the latest_analysis_snapshot
   pages/alerts_page.py          # Zone-proximity matches + Telegram alert history
   pages/reports_page.py         # F&O results monitor (earnings calendar, timing filters)
-  pages/settings.py             # Status strip, chart/alert/appearance panels,
+  pages/settings.py             # Status strip, dashboard-content panel (5 persisted
+                                #   visibility toggles), chart/alert/appearance panels,
                                 #   Telegram setup, monitor control, data management
   pages/pattern_scanner.py      # Pattern scan setup (family, type, scope, filters)
   pages/pattern_results.py      # Pattern results table + scan execution
   pages/pattern_detail.py       # Single-pattern chart with trendline overlays
   pages/pattern_common.py       # Universe resolution + pattern deep-link builder
   pages/placeholders.py         # Trade Journal — routed, awaiting requirements
+  pages/research_page.py        # Market Lens Research Engine (Findings, Trade Candidates,
+                                #   Run Research placeholder, Engine Config, Validation History).
+                                #   Reads ONLY research_engine.store/importer — never harness
+  pages/options_trade_lab.py    # Options Trade Lab (Research Engine sub-page): researches ONE
+                                #   bought CE/PE idea — stock setup (point-in-time, frame cut at
+                                #   the research/buy date) and option suitability judged
+                                #   separately. All interpretation in research_engine/trade_lab.py
+                                #   (pure, tested); live NSE chain via data/nse_options.py behind
+                                #   an explicit fetch button. Premium Burden (not cheap/expensive),
+                                #   observed-flags-only scores + data-coverage meter, three-badge
+                                #   expiry model (Confirmed by NSE / Unverified suggestion / Manual)
+  pages/gap_signals.py          # Signals page: rules graduated from the Research Engine.
+                                #   Gap-Up Continuation (daily, long, confirmed EOD only) with a
+                                #   lifecycle tracker: signals from the last 60 sessions walked
+                                #   under the exact backtest rules into Active / Target hit /
+                                #   Stop loss hit / Time-stopped tabs (counts in labels).
+                                #   Detection + tracking live in analysis/gap_signals.py
+research_engine/
+  harness/                      # Offline backtesting (fetch → detect → simulate → aggregate →
+                                #   reports). Carries a BACKTEST-ONLY zone-engine patch behind
+                                #   enable_backtest_mode() — see Gotcha 34. CLI-run, not app-run
+  store.py                      # SEPARATE SQLite DB: ~/.market-lens/research_engine.db
+  importer.py                   # Loads harness outputs into the store as runs (file reads only)
+  trade_lab.py                  # Options Trade Lab pure logic: smart-text parser, expiry rules,
+                                #   option maths, Premium Burden, sideways/trap scores (observed
+                                #   flags only), verdict mapping, intrinsic/time-value split.
+                                #   Read-only detect_zones; no harness imports
+  cache/, output/               # Generated data — gitignored, never committed
 storage/database.py             # SQLite CRUD (7 tables, incl. pattern_scans and the
                                 #   single-row latest_analysis_snapshot)
 utils/
@@ -121,7 +182,7 @@ utils/
   logger.py                     # File + console logging
 watchlist/manager.py            # Business-rule layer over DB (limits, uniqueness)
 watchlist/models.py             # Watchlist & Stock dataclasses
-tests/                          # 22 test files, 481 tests
+tests/                          # 32 test files, 613 tests
 ```
 
 ## Running Locally
@@ -201,8 +262,9 @@ Two facts a reader of the module list would get wrong:
 A market/sector heatmap dashboard: 20 index/sector groups (`data/market_heatmap.py:GROUPS`) drawn as a clickable tile grid on its own page, with a compact widget on the Market Overview. Not in the sidebar nav — reached from the dashboard's "View Full Heatmap" button, the Quick Tools grid, or a `?heatmap_group=` URL.
 
 - **Tiles are real URL navigations** (`<a target='_self'>` to `?heatmap_group=<id>&heatmap_view=Group Stocks`), which can start a FRESH Streamlit session. Three restore mechanisms make that survivable: `init_session_state()` seeds 11 keys from saved preferences; an empty `analysis_results` is restored from the single-row `latest_analysis_snapshot` SQLite table (written by the results page after each scan); and the heatmap query-param handler uses an idempotency tuple `_hm_qp_last = (group, view)` — not a one-shot flag — so tile-to-tile navigation re-fires but a plain rerun does not clobber in-page selections.
-- **Quotes and scan overlays are cached separately.** Group tiles use `@st.cache_data(ttl=900)`, stock tiles `ttl=300`; the scan-setup counts are layered on AFTER the cache (`_overlay_setup_counts`), so a fresh scan updates setups without invalidating quotes.
-- **Sector tiles can be a basket average, not the index.** When Yahoo's index ticker is missing/not-ok, the tile falls back to an unweighted mean of up to 60 constituents' `change_pct` (`source="basket"` is the only signal). NIFTY200/NIFTY500 tiles are backed by the F&O watchlist by design (`note="F&O coverage"`). Note `market_indices.py` (older) deliberately REFUSES to fetch sector indices for patchiness; `market_heatmap.py` (newer) fetches them and papers over gaps with the basket — two opposite decisions about the same data.
+- **Quotes and scan overlays are cached separately.** Group tiles use `@st.cache_data(ttl=900)`, stock tiles `ttl=90` (plus a cache-version salt so a deploy busts already-cached quotes); the scan-setup counts are layered on AFTER the cache (`_overlay_setup_counts`), so a fresh scan updates setups without invalidating quotes.
+- **Quotes are repaired, not trusted.** Yahoo's current-session daily row can carry `Close=NaN` for the whole market in the evening (Gotcha 16); such quotes are completed from Yahoo intraday against the last valid close, or marked unavailable — never computed from two old sessions (that is how a stock that fell showed as a top gainer). Displayed top movers are additionally revalidated through `_repair_yahoo_quotes`, which prefers NSE's live quote and falls back to Yahoo's fast quote behind a two-failure circuit breaker (NSE's per-equity endpoints are edge-blocked in some environments while its index/chain endpoints work). On a whole-market NaN-close evening the missing closes are completed in ONE batched intraday download (5m, with a 15m retry for whatever the first batch missed) and logged as a single summary line — the per-symbol loop cost ~14s per refresh on such evenings.
+- **Sector tiles can be a basket average, not the index.** When Yahoo's index ticker is missing/not-ok, the tile falls back to an unweighted mean of up to 60 constituents' `change_pct` (`source="basket"` is the only signal). NIFTY200/NIFTY500 tiles are backed by the F&O watchlist by design (`note="F&O coverage"`). Note the division of labour with `market_indices.py`: sector indices live ONLY in `market_heatmap.py` (which papers over Yahoo gaps with the basket), while `market_indices.py` covers only option-enabled index underlyings and papers over Yahoo gaps with a live NSE quote instead — same problem, two different fallbacks.
 
 ## Dropped Rules
 
@@ -264,7 +326,7 @@ After completing any task from `docs/requirements.md`, update both `docs/require
 
 21. **Popover content renders in a portal OUTSIDE the sidebar.** `st.popover` bodies land under `[data-testid="stPopoverBody"]` at body level, so `section[data-testid="stSidebar"] ...` rules do not reach the screener's dropdowns even though they appear inside the sidebar visually.
 
-22. **`dashboard.py` is not a page.** It holds the scan (`run_scan`, `scan_context`) and the helpers the pages share — the screener predicate, exports, the per-stock detail view, single-stock analysis for deep links. `app.main()` routes twelve states on `st.session_state.active_page`: `dashboard` → `market_overview.render_market_overview` (the `else` fallthrough — any unknown value lands here), plus `analysis_results`, `stock_detail`, `market_heatmap`, `alerts`, `reports`, `trade_journal`, `watchlist_manager`, `settings`, `pattern_scanner`, `pattern_results`, `pattern_detail`. `_render_filter_sort_bar` and `_render_results_grid` are still in `dashboard.py` but UNREACHABLE — they lost their caller in the page split and are kept pending review, not because anything calls them. That orphaning also strands `render_stock_card` in `stock_card.py` (only `build_detail_url` is still live from that module).
+22. **`dashboard.py` is not a page.** It holds the scan (`run_scan`, `scan_context`) and the helpers the pages share — the screener predicate, exports, the per-stock detail view, single-stock analysis for deep links. `app.main()` routes fifteen states on `st.session_state.active_page`: `dashboard` → `market_overview.render_market_overview` (the `else` fallthrough — any unknown value lands here), plus `analysis_results`, `stock_detail`, `market_heatmap`, `alerts`, `reports`, `trade_journal`, `watchlist_manager`, `settings`, `research`, `signals`, `options_trade_lab`, `pattern_scanner`, `pattern_results`, `pattern_detail`. `_render_filter_sort_bar` and `_render_results_grid` are still in `dashboard.py` but UNREACHABLE — they lost their caller in the page split and are kept pending review, not because anything calls them. That orphaning also strands `render_stock_card` in `stock_card.py` (only `build_detail_url` is still live from that module).
 
 23. **Every helper in `panels.py` must emit newline-free HTML.** A multi-line f-string produced a whitespace-only line whenever an optional slot (the icon) was empty, and a blank line TERMINATES a markdown HTML block — everything indented after it was then parsed as an indented code block, so cards without an icon rendered their own source as visible text. Cards with icons rendered fine, which is why it survived review.
 
@@ -286,7 +348,11 @@ After completing any task from `docs/requirements.md`, update both `docs/require
 
 32. **Monitor status is probed with flock, never the PID in the lock file.** The PID is still there, and still parses, long after the process it names has died — a stale lock file would report a crashed monitor as running forever. `alerts/monitor_control.py` tries to TAKE the lock: if that succeeds nobody held it, so nothing is running, and it releases immediately (holding it even briefly would make the Start button beside it believe a duplicate exists). The PID is read only after the lock is shown to be held, and only to signal. Related: the cron entry is `45 3 * * 1-5` in machine local time, and cron does not run jobs missed while the machine was down — if the laptop boots after that slot, the monitor simply never starts that day.
 
-33. **"F&O universe" and "F&O Stocks" are different things on the Reports page.** The first is the `Only F&O` toggle; the second is a predefined watchlist that happens to hold the same 208 symbols. With the toggle off the page falls back to the sidebar watchlist and labels it with that watchlist's own name, so a user whose watchlist is already `F&O Stocks` sees 208 either way and the toggle looks broken. It is not — check which label is showing before debugging. Related: the earnings cache is valid for one CALENDAR DAY, so the first visit each morning legitimately shows an empty table and a prompt to refresh.
+33. **The Research Engine harness patches the zone engine — behind an explicit switch, quarantined to harness runners.** `detect_zones` deliberately discards zones whose FUTURE price action invalidates them (M46 forward scan). Correct live; fatal in a backtest (only zones whose stops were never hit survive — an early research run showed literally zero losing zone trades). `research_engine/harness/detectors.py` therefore patches `score_zone` via `enable_backtest_mode()`, which ONLY harness CLI runners call; the harness zone detectors raise if it hasn't been called, and `disable_backtest_mode()` restores the engine. Nothing in `ui/`, `analysis/` or app paths may call it — `tests/test_research_engine.py` enforces this (importing the Research page must leave `score_zone` untouched).
+
+34. **The Research Engine is architecturally separate, including its storage.** Its SQLite lives at `~/.market-lens/research_engine.db` (never in `market_lens.db`); `ui/pages/research_page.py` reads ONLY `research_engine.store`/`importer` (file/DB readers) and must never import `research_engine.harness`. The sidebar item "Research ↗" is an `<a target="_blank">` to `?research=1` (native buttons can't open tabs) — a new tab is a separate Streamlit session, which is the point: the dashboard keeps working in the original tab. Trade Candidates there are HISTORICAL backtest decisions with outcomes, labelled research classifications (TAKE candidate / WAIT / WATCH / REDUCE SIZE / AVOID / NO TRADE), never buy/sell recommendations, and are not surfaced on the main dashboard until out-of-sample validation passes.
+
+35. **"F&O universe" and "F&O Stocks" are different things on the Reports page.** The first is the `Only F&O` toggle; the second is a predefined watchlist that happens to hold the same 208 symbols. With the toggle off the page falls back to the sidebar watchlist and labels it with that watchlist's own name, so a user whose watchlist is already `F&O Stocks` sees 208 either way and the toggle looks broken. It is not — check which label is showing before debugging. Related: the earnings cache is valid for one CALENDAR DAY, so the first visit each morning legitimately shows an empty table and a prompt to refresh.
 
 ## Critical Instruction
 

@@ -208,6 +208,119 @@ Confirmed against the code; none has a fix committed. Ordered by likely impact.
 
 ---
 
+## Research Engine V1 (BUILT — on feature/research-engine, pending merge to develop/main)
+
+The two-layer F&O research study (816,937 simulated trades; see
+`research_engine/output/FnO_Pattern_Research_Report.docx` and
+`Overall_Strategy_Engine_Report.docx`) shipped as a separate subsystem:
+
+- `research_engine/harness/` — the reproducible backtest (CLI-run, survivorship
+  patch quarantined behind `enable_backtest_mode()`).
+- `research_engine/store.py` + `importer.py` — separate DB at
+  `~/.market-lens/research_engine.db`; Run 1 = "2026-08 in-sample year".
+- `ui/pages/research_page.py` — "Market Lens Research Engine": Findings,
+  Trade Candidates (historical, with outcomes), Run Research (V2 placeholder),
+  Engine Config (read-only), Validation History (+ Re-import).
+- Sidebar "Research ↗" opens `?research=1` in a new tab (separate session).
+- 15 tests incl. the isolation guard (page import must not patch `score_zone`).
+
+### Research Engine — Out-of-sample validation (DONE, Run 2)
+
+Run 1's parameters were applied FROZEN (no re-fitting) to the prior year
+(2024-08-11..2025-08-10, daily+weekly, 63,420 trades; intraday history that
+old is unavailable). `research_engine/harness/oos_validate.py`; imported as
+Run 2 "2024-25 out-of-sample (daily+weekly, frozen params)".
+
+**The engine survives at roughly half strength** — TAKE +0.045R (n=4,928,
+PF 1.07) vs NO TRADE −0.056R; AVOID was the worst bucket (−0.187R). Decision
+ordering held. Expect this in-sample→OOS decay pattern in every future run.
+
+Twice-validated (build with confidence): Gap-Up Continuation daily
+(+0.41 → +0.34R), Fresh Zone Touch daily (+0.09 → +0.10R) and weekly
+(+0.07 → +0.09R), MACD bull cross weekly (+0.28 → +0.31R, n=99), the
+zone-location gate itself, and trap T4 breakout-without-volume (+2.9 →
++2.3pp stop uplift — the only trap that replicated on stops).
+
+Exposed as in-sample flukes (do NOT build): weekly hammer (−0.23R OOS) and
+morning star (−0.26R) — the old R4 recommendation is cut back to its
+MACD-cross part only; RSI/stochastic divergence daily (−0.19/−0.20R); MACD
+cross daily (−0.13R); weekly demand bounce (−0.11R). Traps T13/T9 faded to
+~zero stop-uplift OOS (keep as informational flags, not hard gates); T10
+stale zones was strong OOS (+5.6pp) after being negligible in-sample —
+regime-sensitive, but consistent with the app already excluding 2+-tested
+zones.
+
+### Research experiments log (research-only; no product changes)
+
+**Gap definition A/B — prior HIGH vs prior CLOSE (2026-08-24, DECIDED: keep
+production rule unchanged).** `harness/run_gap_ab.sh` + `gap_ab_analysis.py`,
+both test years, daily+weekly; results in `output/gap_definition_ab.csv`.
+Close-based gaps are a SUPERSET of the production rule, so the question is the
+marginal cohort (clears the prior close but not the prior high — "partial
+gaps"). Findings (daily): the marginal cohort is genuinely profitable in both
+years (+0.14R / +0.16R, PF ~1.3, ~700 trades/yr) but roughly HALF the
+production rule's edge (+0.41R / +0.34R, PF 1.9–2.3) with nearly double the
+stop-loss rate (~48% vs ~25–34%). Weekly: unusable under either definition.
+Decision: production stays high-based; the partial-gap cohort has passed the
+two-year bar and could later ship as a clearly-labelled weaker second tier if
+breadth is ever wanted. The `gap_up_close_go` setup stays in the harness as a
+research-only setup and gets re-validated for free in future runs.
+
+**Gap-day base rates (2026-08-24, myth check).** Across both years, the
+gap-up candle itself is a coin flip: full gaps closed green 49.0% of the time
+(baseline any-day: 46.1%), mean open→close −0.03%, and 34% faded >1% from the
+open. The scanner's edge never lived on the gap day — the close-holds filter
+splits the coin flip after the fact and the +0.34R plays out over the
+following sessions. Supporting the full-gap definition: only 20% of full gaps
+filled back to the prior close intraday vs 46% of partial gaps.
+
+**Possible future experiment:** a 1.3% threshold ROBUSTNESS sweep (0.8%–3%).
+The number was inherited from GTF M5 a priori, never optimized — which is why
+the OOS validation is clean. The sweep's goal would be confirming the edge
+sits on a plateau, NOT picking a new "best" value (that would be curve-fitting).
+
+### Options Trade Lab V1 (BUILT — `9a51b1e`, 2026-08-27)
+
+Research Engine sub-page (`active_page="options_trade_lab"`, entry button on
+the Research page, `?options_trade_lab=1` deep link) that researches ONE
+bought CE/PE idea in two layers: stock setup (point-in-time, frame cut at the
+research/buy date — no lookahead, test-pinned) and option suitability. Built
+to the externally-reviewed design: Premium Burden rating (never
+cheap/expensive — no IV history exists), observed-flags-only sideways/trap
+scores with a data-coverage meter (missing data reduces coverage, never adds
+risk), market/sector shown as unscored context (per the OOS finding),
+three-badge expiry model (Confirmed by NSE / Unverified suggestion / Manual —
+accepting a suggestion is MANUAL confirmation; analysis refuses to run on an
+unconfirmed suggestion), lots × lot size × total-quantity arithmetic (lot
+size user-entered), live NSE option chain via `data/nse_options.py` behind an
+explicit fetch (20s timeout; per-strike IV of 0 treated as missing; schema
+verified against the live endpoint; NSE's v3 endpoint serves one expiry per
+request so the wrapper fetches each listed expiry and merges — without that,
+far-month contracts silently fell back to proxy metrics), intrinsic/time-value
+decomposition
+(exact only with user-supplied spot timestamps, else daily-close proxy, else
+descriptive; theta and IV never separated), post-trade learning notes, saves
+to `trade_lab_analyses` in the research DB. Pure logic in
+`research_engine/trade_lab.py`; 21 tests incl. the CDSL-shaped fixture, the
+containing-zone anchor rule, the no-lookahead pin and the per-expiry
+chain-merge behaviour.
+
+V1.1 candidates: importer materializes per-symbol zone-resolution stats
+(currently "not in store" in the coverage meter), multi-strike comparison,
+saved-analyses browser, Word/PDF export.
+
+### Research Engine V2 (PENDING)
+
+| # | Item | Detail |
+|---|------|--------|
+| 1 | Detached background runner | flock-guarded process + `monitor_control`-style probe + progress file; wire the Run Research tab. |
+| 2 | Production graduation (twice-validated list only) | **Gap-Up Continuation daily scanner: BUILT** — Signals page (`ui/pages/gap_signals.py`), single-source detector + lifecycle tracker (`analysis/gap_signals.py:track_signal`, simulator-parity tested) now imported by the harness, `gap_scans` cache table, chart overlay via `?sig=gapup`, Evidence rank (sorting aid; T9/T13 informational only), confirmed-EOD signals from the last 60 sessions grouped into Active / Target hit / Stop loss hit / Time-stopped tabs with counts. **Telegram alerts BUILT (V1.1, `alerts/gap_alerts.py` + monitor hooks):** confirmed-signal alerts after the close (16:00 IST, session-keyed so downtime is caught up for ≤2 sessions with LATE labelling and live status), intraday stop-loss/2R-target touch alerts (5-min polling over the `gap_registry`, provisional + deduped), authoritative EOD resolutions incl. time-stops, three-source bar acquisition (Yahoo daily → intraday synthesis → NSE bhavcopy), per-send history flush, `conditions.gap_alerts` toggle. Still pending: SMA50 gate on fresh zone touches; weekly MACD-cross scan; T4 volume gate + chips in the Pattern Scanner; RR-to-opposing column. |
+| 3 | Live candidate generation | Apply the gate stack to a fresh scan (frozen, twice-validated parameters). |
+| 4 | Rolling re-validation | Re-run OOS quarterly as new data accrues; watch Run-over-run drift in Validation History. |
+| 5 | Real institutional data | NSE delivery %, F&O OI build-up, FII/DII before the Institutional Support Score gets any veto power (OBV/AD tested harmful; VWAP alignment +0.099R was the one good proxy). |
+
+---
+
 ## Pending — Discussed, Not Started
 
 ### UI Redesign — Open Decisions (PENDING, 2026-08-03)
@@ -309,6 +422,52 @@ pyflakes flags it because pyflakes does not honour `# noqa`.)
 ---
 
 ## Completed Features (Non-GTF)
+
+### Global Cues Pre-Open Card (DONE — `13bea23`, 2026-09-02)
+
+Graduated from the global-markets influence study (`bead996`; full report
+in `research_engine/output/global_influence/GLOBAL_INFLUENCE_REPORT.md`,
+10 years, 45 series, no-lookahead calendar). The study's verdict frames
+the card: global cues price the OPENING GAP (Asian same-morning opens
+corr 0.45–0.58, US close ~0.53, US VIX −0.44; ES overnight drift adds
+~0.40 beyond the US close) and stop predicting after 09:15 (all
+open-to-close correlations within −0.10..+0.05). Refuted along the way:
+rupee-weak→IT-next-day, Europe's open driving India's afternoon, and
+previous-day Asia closes as signals.
+
+The card (`data/global_cues.py` + dashboard panel) shows US overnight /
+Asia opens / commodities-FX-rates chips, a gap-bias strip quoting the
+matching rule's historical frequency and sample size, sector flags
+(crude→OMC/paints/airlines, copper→metals, gold→gold names, Nasdaq→IT)
+and risk banners (US VIX spike, DXY+yields combo) at validated
+thresholds only, and the honesty caption verbatim. Preference-gated
+(5th Dashboard Content toggle, default on); hidden card fetches nothing.
+
+A second study committed alongside (`deda146`): the 9/21-EMA-cross /
+EMA+pivot / EMA+pivot+VWAP daily logics — pivot variants refuted (select
+slightly worse-than-average next days), 9/21 cross long a weak
+non-graduating +1.7pp one-day effect (+0.05R, PF 1.08).
+
+### Configurable Dashboard Panels + Option-Index Overview (DONE — `410d314`, 2026-08-28)
+
+Settings gained a **Dashboard Content** panel with four persisted toggles
+(`config/preferences.py` defaults): indices overview, scan overview,
+selected-watchlist movers, and All NSE market movers. The expensive panel —
+All NSE movers, which builds and quotes the full stock universe — defaults
+OFF, and a disabled mover panel builds no quote universe at all
+(test-pinned via `_dashboard_mover_universes`). Market Bias survives the
+indices panel being hidden through a NIFTY-only fallback fetch.
+
+The overview strip grew from two headline indices to the eight NSE/BSE
+option-enabled underlyings (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY,
+NIFTY NEXT 50, NIFTY INDIA FPI 150, SENSEX, BANKEX), fetched concurrently:
+Yahoo history supplies sparkline + 20 EMA where covered, a live NSE
+all-indices quote overlays the headline level/change, and indices without
+Yahoo history degrade to "NSE quote" with "20 EMA unavailable"
+(`ema20=None`) rather than a fabricated trend. Live-verified: Yahoo's
+`^NSMIDCP` is NIFTY NEXT 50 despite the mnemonic, camelCase `fast_info`
+keys resolve, and all six configured NSE index names (including
+NIFTY INDIA FPI 150) exist in the live feed. 8 new tests (571 total).
 
 ### Select Control Borders (DONE — `c4d3fa9`, then app-wide, 2026-08-02)
 

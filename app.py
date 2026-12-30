@@ -21,7 +21,10 @@ from ui.pages.pattern_detail import render_pattern_detail
 from ui.pages.pattern_results import render_pattern_results
 from ui.pages.pattern_scanner import render_pattern_scanner
 from ui.pages.placeholders import render_trade_journal_page
+from ui.pages.gap_signals import render_signals_page
+from ui.pages.options_trade_lab import render_options_trade_lab
 from ui.pages.reports_page import render_reports_page
+from ui.pages.research_page import render_research_page
 from ui.pages.watchlist_manager import render_watchlist_manager
 from ui.pages.settings import render_settings
 from utils.logger import get_logger
@@ -126,9 +129,10 @@ def main() -> None:
                 > [data-testid="stElementContainer"]:first-child
                   [style*="letter-spacing: 0.11px"]
             ) {
-                background-color: #E4E1D4;
-                border-color: #D0CDBC;
+                background: linear-gradient(180deg, #F8FBFF 0%, #F5F8FC 100%);
+                border-color: #DCE6F2;
                 border-radius: 14px;
+                box-shadow: 0 7px 22px rgba(31, 63, 104, 0.06);
             }
 
             /* Sidebar cards: a bordered container whose FIRST child holds a
@@ -154,6 +158,32 @@ def main() -> None:
             /* "Dashboard" wraps to two lines in a three-column sidebar row. */
             section[data-testid="stSidebar"] .stButton button {
                 white-space: nowrap;
+                min-height: 40px;
+                border-radius: 8px;
+                border-color: #E0E7F0;
+                background-color: #FFFFFF;
+                box-shadow: 0 2px 7px rgba(36, 67, 104, 0.05);
+            }
+            section[data-testid="stSidebar"] .stButton button:hover {
+                border-color: #9BBEFF;
+                background-color: #F6FAFF;
+            }
+            /* The illustrated sidebar rows are native Streamlit buttons with
+               custom faces. Streamlit wraps every button in its own element
+               container; if those wrappers keep their default spacing, the
+               nav rows look like separate blocks with huge gaps. Keep wrapper
+               spacing flat and let the button CSS own the rhythm. */
+            section[data-testid="stSidebar"] [data-testid="stElementContainer"]:has(
+                > [data-testid="stButton"]
+            ),
+            section[data-testid="stSidebar"] [data-testid="stButton"] {
+                margin-top: 0 !important;
+                margin-bottom: 0 !important;
+                padding-top: 0 !important;
+                padding-bottom: 0 !important;
+            }
+            section[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
+                gap: 0.45rem !important;
             }
 
             /* Streamlit's sidebar defaults run small and low-contrast — its
@@ -174,6 +204,13 @@ def main() -> None:
             button[data-testid="stBaseButton-primary"] p {
                 color: #FFFFFF;
             }
+            section[data-testid="stSidebar"]
+            button[data-testid="stBaseButton-primary"] {
+                background: linear-gradient(135deg, #176BFF 0%, #1859D9 100%);
+                border-color: #176BFF;
+                box-shadow: 0 5px 12px rgba(23, 91, 217, 0.22);
+            }
+
             section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
                 font-size: 0.84rem;
                 color: #55555E;
@@ -411,6 +448,26 @@ def main() -> None:
 
     init_session_state()
 
+    # Main-navigation links use a same-tab ``?nav=`` route so their custom
+    # HTML can retain the exact layout and illustrated-icon treatment the
+    # sidebar needs. Process each value only once: retaining it in the URL
+    # must never override a later in-app navigation action.
+    _qp_nav = st.query_params.get("nav")
+    _nav_pages = {
+        "dashboard",
+        "watchlist_manager",
+        "pattern_scanner",
+        "signals",
+        "alerts",
+        "reports",
+        "trade_journal",
+        "settings",
+        "market_heatmap",
+    }
+    if _qp_nav in _nav_pages and st.session_state.get("_nav_qp_last") != _qp_nav:
+        st.session_state.active_page = _qp_nav
+        st.session_state["_nav_qp_last"] = _qp_nav
+
     # Open-in-new-tab support: if URL has ?stock=SYMBOL, jump straight to
     # stock detail view so a new browser tab shows the chart directly.
     _qp_stock = st.query_params.get("stock")
@@ -477,6 +534,28 @@ def main() -> None:
             st.session_state["hm_view_widget"] = _qp_heatmap_view
         st.session_state.active_page = "market_heatmap"
         st.session_state["_hm_qp_last"] = _hm_query
+
+    # Research Engine new-tab support. The sidebar's "Research ↗" item is an
+    # <a target="_blank"> (native buttons cannot open tabs), so a fresh session
+    # lands here with ?research=1. One-shot, like ?stock: the flag routes the
+    # first run only, leaving in-tab navigation away from the page free.
+    if st.query_params.get("research") == "1" and not st.session_state.get("_qp_research_handled"):
+        st.session_state.active_page = "research"
+        st.session_state["_qp_research_handled"] = True
+
+    # Gap Signals new-tab support: the cached scan id rides the URL so a fresh
+    # session can restore the results table (same pattern as ?pattern_scan).
+    _qp_gap_scan = st.query_params.get("gap_scan")
+    if _qp_gap_scan and not st.session_state.get("_qp_gap_handled"):
+        st.session_state["_qp_gap_scan_id"] = _qp_gap_scan
+        st.session_state.active_page = "signals"
+        st.session_state["_qp_gap_handled"] = True
+
+    # Options Trade Lab deep link (Research Engine sub-page), one-shot.
+    if st.query_params.get("options_trade_lab") == "1" \
+            and not st.session_state.get("_qp_otl_handled"):
+        st.session_state.active_page = "options_trade_lab"
+        st.session_state["_qp_otl_handled"] = True
 
     try:
         init_db()
@@ -562,6 +641,12 @@ def main() -> None:
         render_watchlist_manager()
     elif page == "settings":
         render_settings()
+    elif page == "research":
+        render_research_page()
+    elif page == "signals":
+        render_signals_page()
+    elif page == "options_trade_lab":
+        render_options_trade_lab()
     else:
         render_market_overview()
 

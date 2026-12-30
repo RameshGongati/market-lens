@@ -24,7 +24,9 @@ import html
 import streamlit as st
 
 from data import market_heatmap as mh
-from data.market_indices import fetch_all_indices, market_bias
+from data.market_indices import INDEX_TICKERS, fetch_all_indices, fetch_index_snapshot, market_bias
+from config.preferences import load_preferences
+from ui.components.stock_card import build_detail_url
 from storage.database import get_all_alerts
 from ui.components.panels import (
     bias_pill,
@@ -58,6 +60,21 @@ def indices_cached() -> list[dict]:
     Streamlit-free and testable.
     """
     return [dict(s) for s in fetch_all_indices()]
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def headline_index_cached() -> dict:
+    """NIFTY 50 only, used by Market Bias when the full index panel is off."""
+    name = "NIFTY 50"
+    return dict(fetch_index_snapshot(name, INDEX_TICKERS[name]))
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def global_cues_cached() -> dict:
+    """Pre-open global cue report, refreshed every 5 minutes."""
+    from data.global_cues import build_cue_report, fetch_global_cues
+
+    return build_cue_report(fetch_global_cues())
 
 
 def _sparkline(values: list[float], up: bool) -> str:
@@ -222,10 +239,291 @@ def _all_market_universe() -> tuple[str, tuple[str, ...]]:
     return "All NSE Market Movers", tuple(symbols)
 
 
+def _scan_breadth(results: dict[str, dict]) -> dict[str, int]:
+    """Mutually comprehensible breadth counts for the latest saved scan."""
+    breadth = {"scanned": len(results), "tradeable": 0, "bullish": 0, "bearish": 0}
+    for res in results.values():
+        zones = [*(res.get("demand_zones") or []), *(res.get("supply_zones") or [])]
+        if not zones:
+            continue
+        best = max(zones, key=lambda zone: float(zone.get("odd_score", 0) or 0))
+        if best.get("category") == "demand":
+            breadth["bullish"] += 1
+        elif best.get("category") == "supply":
+            breadth["bearish"] += 1
+        if any(zone.get("is_tradeable") for zone in zones):
+            breadth["tradeable"] += 1
+    return breadth
+
+
+def _index_chart_url(snap: dict) -> str | None:
+    """Chart deep link for an index tile, or None when it has no Yahoo ticker.
+
+    MIDCPNIFTY and NIFTY INDIA FPI 150 have no Yahoo ticker and NO other
+    history source (jugaad's index-history endpoint no longer parses), so a
+    link would open a page with nothing on it — they stay plain tiles. A
+    ticker with thin history (FINNIFTY, BANKEX) still links: the detail page
+    shows the live quote and says honestly that zone analysis lacks data.
+
+    The URL pins ``src`` to Yahoo Finance regardless of the sidebar selection:
+    Jugaad fetches equity history only, so an index chart opened while Jugaad
+    is active would render empty. Exchange rides along for the header label —
+    the fetch path never suffixes an already-qualified index ticker.
+    """
+    ticker = str(snap.get("ticker") or "")
+    if not ticker:
+        return None
+    exchange = "BSE" if str(snap.get("name", "")).startswith("BSE") else "NSE"
+    return build_detail_url(ticker, exchange, src="Yahoo Finance")
+
+
+_BIAS_STYLES = {
+    "bullish": ("#F0FAF5", "#B9E3CF", "#16794A", "GAP BIAS: BULLISH"),
+    "bearish": ("#FFF4F3", "#F0C8C4", "#C23B33", "GAP BIAS: BEARISH"),
+    "mixed": ("#FFF8EC", "#F0DCB4", "#B4791A", "GAP BIAS: MIXED"),
+    "unknown": ("#F4F5F7", "#DDE1E8", "#707780", "GAP BIAS: UNKNOWN"),
+}
+
+
+def _cue_chip(row: dict, key: str = "change") -> str:
+    """One inline cue chip; Asia rows prefer today's opening print."""
+    value = row.get("open_gap") if row.get("open_gap") is not None else row.get(key)
+    label = html.escape(row["label"])
+    if row.get("open_gap") is not None:
+        label += " (open)"
+    if value is None:
+        return (f"<span style='display:inline-flex;gap:5px;align-items:center;"
+                f"background:#FFFFFF;border:1px solid #E3E7EE;border-radius:7px;"
+                f"padding:3px 8px;font-size:0.7rem;color:#9AA0A8;'>{label} —</span>")
+    unit = row.get("unit", "%")
+    shown = f"{value:+.0f}{unit}" if unit == "bp" else f"{value:+.2f}%"
+    colour = "#16794A" if value >= 0 else "#C23B33"
+    return (f"<span style='display:inline-flex;gap:5px;align-items:center;"
+            f"background:#FFFFFF;border:1px solid #E3E7EE;border-radius:7px;"
+            f"padding:3px 8px;font-size:0.7rem;'>"
+            f"<span style='color:#566175;font-weight:700;'>{label}</span>"
+            f"<span style='color:{colour};font-weight:800;'>{shown}</span></span>")
+
+
+def _render_global_cues(report: dict) -> None:
+    """Pre-open global cues with the study's own hit rates as evidence labels.
+
+    Every number shown here is a HISTORICAL frequency from the 10y
+    global-influence study — the card never predicts, and its caption states
+    the study's central finding: cues price the open, not the day.
+    """
+    with st.container(border=True):
+        section_title("Global Cues (Pre-Open)")
+        if not report.get("ok"):
+            st.caption("Global cue data unavailable right now — the card will "
+                       "populate on the next refresh.")
+            return
+        bg, border, colour, label = _BIAS_STYLES.get(
+            report.get("bias", "unknown"), _BIAS_STYLES["unknown"])
+        st.markdown(
+            f"<div style='background:{bg};border:1px solid {border};"
+            f"border-left:4px solid {colour};border-radius:8px;"
+            f"padding:8px 12px;margin-bottom:8px;'>"
+            f"<span style='font-size:0.7rem;font-weight:800;color:{colour};"
+            f"letter-spacing:0.4px;'>{label}</span>"
+            f"<div style='font-size:0.78rem;color:#3D4657;margin-top:2px;'>"
+            f"{html.escape(report.get('evidence', ''))}</div></div>",
+            unsafe_allow_html=True,
+        )
+        groups = report.get("groups", {})
+        for grp, title in (("us", "US overnight"), ("asia", "Asia this morning"),
+                           ("cmdty", "Commodities · FX · rates")):
+            rows = groups.get(grp) or []
+            if not rows:
+                continue
+            chips = "".join(_cue_chip(r) for r in rows)
+            st.markdown(
+                f"<div style='margin:4px 0;'><span style='font-size:0.66rem;"
+                f"font-weight:800;color:#7A818D;text-transform:uppercase;"
+                f"margin-right:7px;'>{title}</span>"
+                f"<span style='display:inline-flex;flex-wrap:wrap;gap:5px;"
+                f"vertical-align:middle;'>{chips}</span></div>",
+                unsafe_allow_html=True,
+            )
+        for flag in report.get("risk_flags", []):
+            st.markdown(
+                f"<div style='background:#FFF4F3;border:1px solid #F0C8C4;"
+                f"border-radius:7px;padding:6px 10px;margin:5px 0;"
+                f"font-size:0.74rem;color:#8A2A24;'>&#9888;&#65039; "
+                f"{html.escape(flag)}</div>", unsafe_allow_html=True)
+        for flag in report.get("sector_flags", []):
+            st.markdown(
+                f"<div style='background:#F6F9FF;border:1px solid #D9E4F5;"
+                f"border-radius:7px;padding:6px 10px;margin:5px 0;"
+                f"font-size:0.74rem;color:#2C4A77;'>"
+                f"{html.escape(flag)}</div>", unsafe_allow_html=True)
+        st.caption(f"{report.get('caption', '')} · As of {report.get('as_of', '')}")
+
+
+def _render_indices_overview(indices: list[dict]) -> None:
+    """Option-enabled NSE/BSE indices, arranged as compact stable tiles.
+
+    Tiles with a Yahoo ticker are anchors opening the stock-detail chart in a
+    new tab (a separate Streamlit session — the URL carries the context, see
+    Gotcha 13); quote-only tiles render as plain divs.
+    """
+    with st.container(border=True):
+        section_title("Today's Options Indices Overview")
+        st.caption("NSE and BSE index-option underlyings with daily movement and available 20 EMA context. Indices marked ↗ open their chart in a new tab.")
+        column_count = 4 if len(indices) >= 8 else 3
+        for start in range(0, len(indices), column_count):
+            columns = st.columns(column_count, gap="small")
+            for column, snap in zip(columns, indices[start:start + column_count]):
+                with column:
+                    ok = bool(snap.get("ok"))
+                    up = float(snap.get("change", 0.0) or 0.0) >= 0
+                    colour = "#16794A" if up else "#C23B33"
+                    tint = "#F0FAF5" if up else "#FFF4F3"
+                    border = "#B9E3CF" if up else "#F0C8C4"
+                    value = f"{float(snap.get('last', 0.0)):,.2f}" if ok else "—"
+                    delta = (
+                        f"{float(snap.get('change', 0.0)):+,.2f} "
+                        f"({float(snap.get('change_pct', 0.0)):+.2f}%)"
+                        if ok else "Unavailable"
+                    )
+                    ema_side = snap.get("above_ema20")
+                    ema_text = (
+                        "Above 20 EMA" if ema_side is True else
+                        "Below 20 EMA" if ema_side is False else "20 EMA unavailable"
+                    )
+                    spark = _sparkline(snap.get("spark") or [], up)
+                    history_label = "Recent trend" if spark else "NSE quote"
+                    name = html.escape(str(snap.get("name", "Index")))
+                    url = _index_chart_url(snap)
+                    open_hint = (
+                        "<span style='margin-left:auto;font-size:0.72rem;"
+                        "color:#8A94A6;line-height:1;'>&#8599;</span>"
+                    ) if url else ""
+                    # Every slot has a fixed height (name row, price, delta,
+                    # bottom row) so tiles come out equal WITHOUT stretching a
+                    # tall min-height around sparse content — a 200px box with
+                    # ~110px of content read as a hollow slab.
+                    tile = (
+                        f"<div style='background:{tint};border:1px solid {border};"
+                        f"border-top:3px solid {colour};border-radius:7px;padding:9px 12px;"
+                        f"margin-bottom:8px;display:flex;flex-direction:column;"
+                        f"box-sizing:border-box;'>"
+                        f"<div style='display:flex;align-items:center;gap:7px;height:30px;"
+                        f"overflow:hidden;'>"
+                        f"<span style='width:7px;height:7px;border-radius:50%;background:{colour};"
+                        f"display:inline-block;flex:0 0 7px;'></span>"
+                        f"<span style='font-size:0.67rem;color:#566175;font-weight:800;"
+                        f"text-transform:uppercase;line-height:1.25;display:-webkit-box;"
+                        f"-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;'>"
+                        f"{name}</span>{open_hint}"
+                        f"</div><div style='font-size:1.12rem;font-weight:800;color:#16233A;"
+                        f"margin-top:4px;height:26px;'>{value}</div>"
+                        f"<div style='font-size:0.72rem;color:{colour};font-weight:700;"
+                        f"height:17px;white-space:nowrap;overflow:hidden;'>{delta}</div>"
+                        f"<div style='display:flex;align-items:center;justify-content:space-between;"
+                        f"gap:8px;margin-top:7px;height:30px;'>"
+                        f"<div style='display:flex;align-items:center;gap:6px;overflow:hidden;'>"
+                        f"{spark}<span style='font-size:0.59rem;color:#8A8F98;"
+                        f"white-space:nowrap;'>{history_label}</span>"
+                        f"</div><span style='font-size:0.6rem;color:#596579;background:#FFFFFF;"
+                        f"border:1px solid #D9E0E8;border-radius:999px;padding:2px 6px;"
+                        f"white-space:nowrap;'>{ema_text}</span></div>"
+                        f"</div>"
+                    )
+                    if url:
+                        # The outer <div> keeps markdown treating this as an
+                        # HTML block: content starting with <a> (an inline
+                        # element) gets wrapped in a margined <p>, which
+                        # pushed linked tiles below their unlinked neighbours.
+                        tile = (
+                            f"<div><a href='{html.escape(url, quote=True)}' target='_blank' "
+                            f"title='Open {name} chart in a new tab' "
+                            f"style='text-decoration:none;color:inherit;display:block;'>"
+                            f"{tile}</a></div>"
+                        )
+                    st.markdown(tile, unsafe_allow_html=True)
+
+
+def _render_scan_overview(results: dict[str, dict]) -> None:
+    """Latest scan breadth, leaders and zone states, with no market quotes."""
+    with st.container(border=True):
+        section_title("Scan Overview")
+        if not results:
+            st.caption("Run an analysis to populate scan breadth and setup states.")
+            return
+
+        breadth = _scan_breadth(results)
+        summary = st.columns(4)
+        for column, (label, key) in zip(summary, [
+            ("Scanned", "scanned"),
+            ("Tradeable", "tradeable"),
+            ("Bullish", "bullish"),
+            ("Bearish", "bearish"),
+        ]):
+            column.metric(label, breadth[key])
+
+        leader_left, leader_right = st.columns(2)
+        leaders = [
+            (leader_left, "Best Long", _best_by_bias(results, "bullish"), "#16794A"),
+            (leader_right, "Best Short", _best_by_bias(results, "bearish"), "#C23B33"),
+        ]
+        for column, label, symbols, colour in leaders:
+            with column:
+                text = ", ".join(symbols) if symbols else "—"
+                st.markdown(
+                    f"<div style='padding:4px 0 7px;border-bottom:1px solid #ECEEF1;'>"
+                    f"<div style='font-size:0.64rem;color:#7A818D;font-weight:800;"
+                    f"text-transform:uppercase;'>{label}</div>"
+                    f"<div style='font-size:0.78rem;color:{colour};font-weight:700;"
+                    f"margin-top:2px;'>{html.escape(text)}</div></div>",
+                    unsafe_allow_html=True,
+                )
+
+        counts = _zone_state_counts(results)
+        states = st.columns(4)
+        for column, (label, key, colour) in zip(states, [
+            ("Near Demand", "demand", "#16794A"),
+            ("Near Supply", "supply", "#C23B33"),
+            ("Waiting", "waiting", "#B4791A"),
+            ("Avoid / Weak", "avoid", "#707780"),
+        ]):
+            with column:
+                st.markdown(
+                    f"<div style='padding:9px 2px 3px;'>"
+                    f"<div style='font-size:0.64rem;color:#7A818D;font-weight:700;'>"
+                    f"{html.escape(label)}</div>"
+                    f"<div style='font-size:1.18rem;color:{colour};font-weight:850;'>"
+                    f"{counts[key]}</div>"
+                    f"<div style='font-size:0.62rem;color:#9298A1;'>stocks</div></div>",
+                    unsafe_allow_html=True,
+                )
+
+
+def _dashboard_mover_universes(
+    prefs: dict,
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Build only the mover universes the user explicitly enabled.
+
+    Keeping the preference check outside the universe helpers is important:
+    the All NSE helper walks every stock batch, and the resulting symbols are
+    then quoted by the mover card. A hidden panel must perform neither step.
+    """
+    universes: list[tuple[str, tuple[str, ...]]] = []
+    if bool(prefs.get("dashboard_show_watchlist_movers", True)):
+        universes.append(_selected_watchlist_universe())
+    if bool(prefs.get("dashboard_show_all_nse_movers", False)):
+        universes.append(_all_market_universe())
+    return universes
+
+
 def render_market_overview() -> None:
     """Render the dashboard landing page."""
     results: dict[str, dict] = st.session_state.get("analysis_results", {}) or {}
     scanned = len(results)
+    prefs = load_preferences()
+    show_indices_overview = bool(prefs.get("dashboard_show_indices_overview", True))
+    show_scan_overview = bool(prefs.get("dashboard_show_scan_overview", True))
+    show_global_cues = bool(prefs.get("dashboard_show_global_cues", True))
 
     # ---- Header -----------------------------------------------------------
     head_l, head_r = st.columns([3, 2])
@@ -251,7 +549,7 @@ def render_market_overview() -> None:
             )
         with cols[1]:
             st.button(
-                "Pattern Scan Results", icon=":material/query_stats:",
+                "Pattern Results", icon=":material/query_stats:",
                 use_container_width=True, key="mo_pattern_results",
                 disabled=not bool(st.session_state.get("pattern_scan_results")),
                 on_click=_go_pattern_results,
@@ -265,7 +563,7 @@ def render_market_overview() -> None:
             )
 
     # ---- Top summary cards -------------------------------------------------
-    indices = indices_cached()
+    indices = indices_cached() if show_indices_overview else [headline_index_cached()]
     bias, bias_reason = market_bias(indices)  # type: ignore[arg-type]
     heatmap_tiles = dashboard_heatmap_tiles()
     strong_sectors = strong_sector_count(heatmap_tiles)
@@ -319,89 +617,41 @@ def render_market_overview() -> None:
             tone="purple" if scanned else "muted",
         )
 
-    # ---- Market overview + heatmap ----------------------------------------
+    # ---- Index overview + scan overview + heatmap -------------------------
     left, right = st.columns([3, 2])
     with left:
-        with st.container(border=True):
-            section_title("Today's Market Overview")
-            cols = st.columns(len(indices) + 2)
-            for col, snap in zip(cols, indices):
-                with col:
-                    up = snap["change"] >= 0
-                    colour = "#1e7e34" if up else "#c92a2a"
-                    val = f"{snap['last']:,.2f}" if snap["ok"] else "—"
-                    delta = (
-                        f"{snap['change']:+,.2f} ({snap['change_pct']:+.2f}%)"
-                        if snap["ok"] else "unavailable"
-                    )
-                    st.markdown(
-                        f"<div style='font-size:0.7rem;color:#6B6B63;"
-                        f"font-weight:700;'>{html.escape(snap['name'])}</div>"
-                        f"<div style='font-size:1.1rem;font-weight:700;'>{val}</div>"
-                        f"<div style='font-size:0.72rem;color:{colour};'>{delta}</div>"
-                        f"{_sparkline(snap['spark'], up)}",
-                        unsafe_allow_html=True,
-                    )
-            with cols[-2]:
-                st.markdown(
-                    "<div style='font-size:0.7rem;color:#6B6B63;font-weight:700;'>"
-                    "BEST LONG</div>", unsafe_allow_html=True)
-                longs = _best_by_bias(results, "bullish")
-                st.markdown(
-                    f"<div style='font-size:0.82rem;color:#1e7e34;font-weight:600;'>"
-                    f"{html.escape(', '.join(longs)) if longs else '—'}</div>",
-                    unsafe_allow_html=True)
-            with cols[-1]:
-                st.markdown(
-                    "<div style='font-size:0.7rem;color:#6B6B63;font-weight:700;'>"
-                    "BEST SHORT</div>", unsafe_allow_html=True)
-                shorts = _best_by_bias(results, "bearish")
-                st.markdown(
-                    f"<div style='font-size:0.82rem;color:#c92a2a;font-weight:600;'>"
-                    f"{html.escape(', '.join(shorts)) if shorts else '—'}</div>",
-                    unsafe_allow_html=True)
-
-            st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
-            counts = _zone_state_counts(results)
-            pills = st.columns(4)
-            for col, (label, key, tone) in zip(pills, [
-                ("Near Demand", "demand", "bullish"),
-                ("Near Supply", "supply", "bearish"),
-                ("Waiting for Confirmation", "waiting", "warning"),
-                ("Avoid / Weak Setup", "avoid", "muted"),
-            ]):
-                with col:
-                    stat_card(label, f"{counts[key]}", "stocks", tone=tone)
+        # The cues card fetches only when enabled — a hidden panel must cost
+        # nothing, same rule as the mover universes.
+        if show_global_cues:
+            _render_global_cues(global_cues_cached())
+        if show_indices_overview:
+            _render_indices_overview(indices)
+        if show_scan_overview:
+            _render_scan_overview(results)
 
     with right:
         render_dashboard_heatmap_card(results)
 
     # ---- Movers ------------------------------------------------------------
-    source_name = st.session_state.get("selected_data_source", "Yahoo Finance")
-    credentials = _source_credentials()
-    selected_title, selected_symbols = _selected_watchlist_universe()
-    all_title, all_symbols = _all_market_universe()
-    mover_left, mover_right = st.columns(2)
-    with mover_left:
-        render_dashboard_movers_card(
-            selected_title,
-            selected_symbols,
-            source_name,
-            credentials,
-            results,
-            limit=5,
-            compact=True,
-        )
-    with mover_right:
-        render_dashboard_movers_card(
-            all_title,
-            all_symbols,
-            source_name,
-            credentials,
-            results,
-            limit=5,
-            compact=True,
-        )
+    mover_universes = _dashboard_mover_universes(prefs)
+    if mover_universes:
+        source_name = st.session_state.get("selected_data_source", "Yahoo Finance")
+        credentials = _source_credentials()
+        # Keep mover cards a stable half-row width. A single enabled card
+        # stays in the left column instead of stretching across the page;
+        # enabling both fills the matching right column.
+        mover_columns = st.columns(2)
+        for column, (title, symbols) in zip(mover_columns, mover_universes):
+            with column:
+                render_dashboard_movers_card(
+                    title,
+                    symbols,
+                    source_name,
+                    credentials,
+                    results,
+                    limit=5,
+                    compact=True,
+                )
 
     # ---- Opportunities + sector strength ----------------------------------
     opp_col, sect_col = st.columns([3, 2])
