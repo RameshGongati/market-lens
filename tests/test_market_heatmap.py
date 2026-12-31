@@ -80,8 +80,9 @@ def test_mover_yahoo_daily_symbols_selects_top_gainers_and_losers() -> None:
 
 
 def test_repair_yahoo_quotes_uses_yahoo_fast_quote(monkeypatch) -> None:
-    """The repair path is Yahoo's fast quote: NSE has no working per-equity
-    quote endpoint (verified 2026-12-31), so no NSE round trip is attempted.
+    """The repair path is Yahoo's fast quote: no working NSE per-equity
+    quote endpoint was found (2026-12-31; getSymbolData not ruled out), so no
+    NSE round trip is attempted.
     """
     quotes = {
         "PAYTM": {

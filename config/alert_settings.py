@@ -27,6 +27,13 @@ _CONFIG_PATH = os.path.join(os.path.dirname(__file__), "alert_config.json")
 _READ_ATTEMPTS = 3
 _READ_RETRY_SEC = 0.2
 
+# Cooldown modes as stored under conditions.cooldown. Settings saves them and
+# the Alerts page reads them back, so both import the spelling from here: the
+# "Clear past alerts" warning once tested for a value Settings never wrote.
+COOLDOWN_PER_DAY = "once_per_zone_per_day"
+COOLDOWN_EVERY_APPROACH = "every_approach"
+COOLDOWN_EVER = "once_per_zone_ever"
+
 _DEFAULTS: dict[str, Any] = {
     "enabled": False,
     "telegram": {
@@ -39,7 +46,7 @@ _DEFAULTS: dict[str, Any] = {
         "proximity_pct": 1.0,
         "min_score": 6,
         "zone_type": "both",
-        "cooldown": "once_per_zone_per_day",
+        "cooldown": COOLDOWN_PER_DAY,
         # Gap-Up Continuation alerts (Signals V1.1). Nested keys are NOT
         # back-filled into older config files — readers must default to True
         # when the key is absent (gap_alerts.gap_alerts_enabled does).

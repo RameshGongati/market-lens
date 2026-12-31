@@ -19,6 +19,7 @@ from alerts.manager import check_and_trigger_alerts
 from alerts.zone_alert_checker import check_zone_alerts
 from analysis.base import BaseAnalysis
 from analysis.demand_supply import DemandSupplyAnalysis
+from analysis.trade_plan import attach_trade_plan, setup_row
 from analysis.trend_following import TrendFollowingAnalysis
 from config.alert_settings import load_alert_config
 from config.trading_config import get_timeframe
@@ -27,6 +28,7 @@ from data.manager import (
     FetchMeta,
     fetch_for_trading_type,
     interval_display_label,
+    plan_timeframe,
 )
 from storage.database import get_all_alerts, save_analysis_result
 from ui.components.panels import scan_progress
@@ -61,11 +63,26 @@ def _nearest_zones(result: dict) -> list[dict]:
     return zones
 
 
+def _screener_zones(result: dict) -> list[dict]:
+    """The zones the proximity / score / strength filters judge a stock by.
+
+    A stock with a trade plan is judged by the plan's zone alone, because that
+    is the zone its results row shows: an "ODD 6+" filter must not let through
+    a row displaying 5.0 on the strength of some other zone. A stock without a
+    plan is judged by its nearest demand and supply zones, as before.
+    """
+    setup = setup_row(result)
+    if setup["from_plan"]:
+        return [setup["zone"]]
+    return _nearest_zones(result)
+
+
 def _passes_screener(result: dict) -> bool:
     """Return True if *result* passes all active screener filters.
 
     Reads screener state from session state. A stock passes if ANY of its
-    nearest zones (demand or supply) satisfies all active criteria.
+    screener zones (see ``_screener_zones``) satisfies all active criteria.
+    Zone Confirmation mode is separate and keeps reading its own zone list.
     """
     strength_filter: list[str] = st.session_state.get("screener_zone_strength", [])
 
@@ -98,7 +115,7 @@ def _passes_screener(result: dict) -> bool:
     if price <= 0:
         return False
 
-    zones = _nearest_zones(result)
+    zones = _screener_zones(result)
     if not zones:
         return False
 
@@ -287,6 +304,8 @@ def _scan_stock_worker(
         "stock_id": stock.id,
         "exchange": stock.exchange,
     })
+    # After the update above: the plan has to see the live price.
+    attach_trade_plan(result, *plan_timeframe(fetch_meta))
     return result, bool(fetch_meta["fell_back"])
 
 
@@ -681,7 +700,7 @@ def _run_single_stock_analysis(symbol: str) -> dict:
 
     try:
         quote = ds_manager.get_quote(full_symbol)
-        hist, _meta = fetch_for_trading_type(
+        hist, fetch_meta = fetch_for_trading_type(
             full_symbol, trading_type, fetch_fn=ds_manager.get_history
         )
         if hist is None:
@@ -708,6 +727,7 @@ def _run_single_stock_analysis(symbol: str) -> dict:
             "stock_id": 0,
             "exchange": exchange,
         })
+        attach_trade_plan(result, *plan_timeframe(fetch_meta))
         return result
     except Exception as exc:
         logger.error("Single-stock analysis error for %s: %s", symbol, exc)

@@ -23,7 +23,13 @@ import streamlit as st
 
 from alerts.monitor_control import is_running, monitor_pid, start_monitor, stop_monitor
 from alerts.telegram import format_test_message, send_to_all_recipients
-from config.alert_settings import load_alert_config, save_alert_config
+from config.alert_settings import (
+    COOLDOWN_EVER,
+    COOLDOWN_EVERY_APPROACH,
+    COOLDOWN_PER_DAY,
+    load_alert_config,
+    save_alert_config,
+)
 from config.credentials import clear_credentials
 from config.preferences import (
     SCAN_PROGRESS_STYLE_OPTIONS,
@@ -657,9 +663,9 @@ _PROXIMITY_OPTIONS = {"0.5%": 0.5, "1%": 1.0, "2%": 2.0, "3%": 3.0}
 _SCORE_OPTIONS = [5.0, 5.5, 6.0, 6.5, 7.0]
 _ZONE_TYPE_OPTIONS = {"Both": "both", "Demand only": "demand", "Supply only": "supply"}
 _COOLDOWN_OPTIONS = {
-    "Once per zone per day": "once_per_zone_per_day",
-    "Every approach": "every_approach",
-    "Once per zone ever": "once_per_zone_ever",
+    "Once per zone per day": COOLDOWN_PER_DAY,
+    "Every approach": COOLDOWN_EVERY_APPROACH,
+    "Once per zone ever": COOLDOWN_EVER,
 }
 _STOCKS_SOURCE_OPTIONS = ["Watchlist", "F&O", "All NSE", "Custom"]
 _STOCKS_SOURCE_MAP = {
@@ -723,7 +729,7 @@ def _render_alert_conditions(cfg: dict) -> None:
 
         cd_labels = list(_COOLDOWN_OPTIONS)
         cd_label = next((k for k, v in _COOLDOWN_OPTIONS.items()
-                         if v == cond.get("cooldown", "once_per_zone_per_day")),
+                         if v == cond.get("cooldown", COOLDOWN_PER_DAY)),
                         "Once per zone per day")
         cooldown = st.selectbox(
             "Alert cooldown", cd_labels, index=cd_labels.index(cd_label),

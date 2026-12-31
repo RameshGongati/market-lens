@@ -19,9 +19,11 @@ anything that could be a list.
 """
 
 from datetime import datetime
+from html import escape
 from pathlib import Path
 from typing import Any
 
+from analysis.trade_plan import plan_of, room_text, setup_row, timeframe_text
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -142,6 +144,67 @@ def _last_cross_text(result: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+# The scan table's zone columns on the Excel Summary sheet, in step with
+# _setup_cells. "Action/Signal" leads because a Trend Following stock has a
+# signal there and no zone.
+_SETUP_HEADERS = ["Action/Signal", "Zone", "Zone Status", "ODD", "Strength",
+                  "Confirmation"]
+
+
+def _setup_cells(result: dict[str, Any]) -> list[Any]:
+    """Action, Zone, Zone Status, ODD, Strength and Confirmation for one stock.
+
+    The SAME values the results table shows: they come from
+    ``trade_plan.setup_row``, so they describe the trade plan's zone when
+    there is a plan. A Trend Following stock has no zone, so it keeps its
+    signal and the engine's strength.
+    """
+    if is_trend_following_result(result):
+        return [str(result.get("signal", "HOLD")), "—", "—", "—",
+                str(result.get("strength", "—")), "—"]
+    setup = setup_row(result)
+    return [setup["action"], setup["side"], setup["freshness"],
+            setup["odd"] if setup["zone"] else "—", setup["strength"],
+            setup["confirmation"]]
+
+
+def _pdf_setup_line(result: dict[str, Any]) -> str:
+    """The stock's zone in one line for its PDF section, as paragraph markup."""
+    setup = setup_row(result)
+    zone = setup["zone"]
+    if zone is None:
+        return "Setup: no zone scoring 5 or more."
+    return (
+        f"Setup: {setup['side']} {escape(str(zone.get('zone_type', '')))} | "
+        f"{setup['freshness']} | ODD {setup['odd']:g} | "
+        f"Strength: {escape(setup['strength'])} | "
+        f"Confirmation: {setup['confirmation']}"
+    )
+
+
+# Trade-plan columns on the Excel Summary sheet, in step with _plan_row.
+_PLAN_HEADERS = ["Entry", "Stop Loss", "Target 1", "Target 2", "RR (Min)",
+                 "Plan Zone", "Plan Timeframe", "Plan Note"]
+
+
+def _plan_row(result: dict[str, Any]) -> list[Any]:
+    """One stock's trade plan as cells. Prices stay numeric for Excel."""
+    plan = plan_of(result)
+    if not plan["ok"]:
+        return ["—"] * 6 + [timeframe_text(plan), f"No Trade: {plan['reason']}"]
+    notes = [room_text(plan)]
+    if plan["target1_blocked"]:
+        notes.append("opposing zone before Target 1")
+    if plan["entry_reached"]:
+        notes.append("price has already reached the entry")
+    return [
+        plan["entry"], plan["stop_loss"], plan["target1"], plan["target2"],
+        plan["room_r"] if plan["room_r"] is not None else "Clear",
+        f"{plan['category'].title()} {plan['zone_type']}",
+        timeframe_text(plan), "; ".join(notes),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Excel export
 # ---------------------------------------------------------------------------
@@ -174,7 +237,9 @@ def export_to_excel(
     Creates three sheets:
 
     * **Summary** — one row per stock: symbol, trading type, primary
-      strategy, status/signal, strength, price, change %, one-line summary.
+      strategy, the results table's zone columns (action/signal, zone, zone
+      status, ODD, strength, confirmation), price, change %, one-line
+      summary, then the trade plan.
     * **Details** — strategy-specific rows: per-zone rows for Demand/Supply
       results, per-stock signal/cross rows for Trend Following results.
     * **Alerts** — alert history (unchanged).
@@ -221,36 +286,31 @@ def export_to_excel(
     ws_summary = wb.active
     ws_summary.title = "Summary"
     _style_header_row(ws_summary, [
-        "Symbol", "Trading Type", "Primary Strategy", "Status/Signal",
-        "Strength", "Price (₹)", "Change %", "Summary",
+        "Symbol", "Trading Type", "Primary Strategy", *_SETUP_HEADERS,
+        "Price (₹)", "Change %", "Summary", *_PLAN_HEADERS,
     ])
 
-    status_fills = {
-        "bullish": PatternFill(start_color="D4EDDA", end_color="D4EDDA", fill_type="solid"),
-        "bearish": PatternFill(start_color="F8D7DA", end_color="F8D7DA", fill_type="solid"),
-        "neutral": PatternFill(start_color="FFF3CD", end_color="FFF3CD", fill_type="solid"),
-    }
+    # Rows are tinted by the Action/Signal cell, so the colour and the word
+    # in that cell always agree.
+    green = PatternFill(start_color="D4EDDA", end_color="D4EDDA", fill_type="solid")
+    red = PatternFill(start_color="F8D7DA", end_color="F8D7DA", fill_type="solid")
+    amber = PatternFill(start_color="FFF3CD", end_color="FFF3CD", fill_type="solid")
+    action_fills = {"BUY": green, "SELL": red, "WAIT": amber, "HOLD": amber}
 
     for symbol, r in results_map.items():
-        status = str(r.get("status", "neutral"))
-        # Trend Following stocks lead with their BUY/SELL/HOLD signal;
-        # D/S stocks show the bullish/bearish/neutral status.
-        status_or_signal = (
-            str(r.get("signal", "HOLD")) if is_trend_following_result(r)
-            else status.capitalize()
-        )
+        setup_cells = _setup_cells(r)
         row = [
             symbol,
             trading_type or "—",
             primary or "—",
-            status_or_signal,
-            str(r.get("strength", "—")),
+            *setup_cells,
             r.get("current_price", 0.0),
             r.get("change_pct", 0.0),
             str(r.get("summary", "")),
+            *_plan_row(r),
         ]
         ws_summary.append(row)
-        fill = status_fills.get(status)
+        fill = action_fills.get(setup_cells[0])
         if fill:
             for cell in ws_summary[ws_summary.max_row]:
                 cell.fill = fill
@@ -329,6 +389,31 @@ def export_to_excel(
 # ---------------------------------------------------------------------------
 # PDF export
 # ---------------------------------------------------------------------------
+
+def _pdf_plan_cells(result: dict[str, Any]) -> list[str]:
+    """Entry, Stop Loss, Target 1 and RR (Min) for the PDF summary table."""
+    plan = plan_of(result)
+    if not plan["ok"]:
+        return ["—"] * 4
+    room = "Clear" if plan["room_r"] is None else f"{plan['room_r']:.2f}:1"
+    return [f"{plan['entry']:,.2f}", f"{plan['stop_loss']:,.2f}",
+            f"{plan['target1']:,.2f}",
+            f"{room} (!)" if plan["target1_blocked"] else room]
+
+
+def _pdf_plan_line(result: dict[str, Any]) -> str:
+    """One-line trade plan for a stock's PDF section, as paragraph markup."""
+    plan = plan_of(result)
+    if not plan["ok"]:
+        return f"Trade plan: No Trade. {escape(plan['reason'])}"
+    warning = " Opposing zone is before Target 1." if plan["target1_blocked"] else ""
+    return (
+        f"Trade plan, {escape(timeframe_text(plan))}: "
+        f"Entry {plan['entry']:,.2f} | Stop loss {plan['stop_loss']:,.2f} | "
+        f"Target 1 {plan['target1']:,.2f} | Target 2 {plan['target2']:,.2f} | "
+        f"Room: {escape(room_text(plan))}.{warning}"
+    )
+
 
 def export_to_pdf(
     results: dict[str, dict[str, Any]] | list[dict[str, Any]],
@@ -417,22 +502,27 @@ def export_to_pdf(
     # Summary table
     if not symbol_filter:
         story.append(Paragraph("Summary", styles["Heading2"]))
-        table_data = [["Symbol", "Status/Signal", "Strength", "Price (₹)", "Change %"]]
+        # Action, Zone, ODD and Strength are the results table's own values
+        # (see _setup_cells). Zone Status and Confirmation do not fit across
+        # the page; they are on each stock's "Setup" line below.
+        table_data = [["Symbol", "Action", "Zone", "ODD", "Strength",
+                       "Price (₹)", "Change %",
+                       "Entry", "Stop Loss", "Target 1", "RR (Min)"]]
         for sym, r in filter_results.items():
-            status_or_signal = (
-                str(r.get("signal", "HOLD")) if is_trend_following_result(r)
-                else str(r.get("status", "—")).capitalize()
-            )
+            action, zone_side, _status, odd, zone_strength, _conf = _setup_cells(r)
             try:
                 chg_str = f"{float(r.get('change_pct', 0)):+.2f}%"
             except (TypeError, ValueError):
                 chg_str = "—"
             table_data.append([
                 sym,
-                status_or_signal,
-                str(r.get("strength", "—")),
+                action,
+                zone_side,
+                f"{odd:g}" if isinstance(odd, float) else odd,
+                zone_strength,
                 _fmt_price(r.get("current_price")),
                 chg_str,
+                *_pdf_plan_cells(r),
             ])
         t = Table(table_data, hAlign="LEFT")
         t.setStyle(TableStyle([
@@ -441,7 +531,10 @@ def export_to_pdf(
             ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
             ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8f9fa")]),
-            ("FONTSIZE", (0, 0), (-1, -1), 9),
+            # Eleven columns have to fit the 439pt inside the A4 margins.
+            ("FONTSIZE", (0, 0), (-1, -1), 7),
+            ("LEFTPADDING", (0, 0), (-1, -1), 3),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
             ("TOPPADDING", (0, 0), (-1, -1), 4),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
         ]))
@@ -453,6 +546,10 @@ def export_to_pdf(
         status = str(r.get("status", "neutral"))
         strength = str(r.get("strength", "—"))
         color_hex = {"bullish": "#155724", "bearish": "#721c24", "neutral": "#856404"}.get(status, "#000")
+        # Demand/Supply sections are headed by the results table's Action,
+        # coloured to match, so the heading and the table cannot disagree.
+        action = _setup_cells(r)[0]
+        action_hex = {"BUY": "#155724", "SELL": "#721c24"}.get(action, "#856404")
 
         if is_trend_following_result(r):
             signal = str(r.get("signal", "HOLD"))
@@ -470,7 +567,7 @@ def export_to_pdf(
             story.append(Paragraph(_last_cross_text(r), styles["Normal"]))
         else:
             story.append(Paragraph(
-                f'<font color="{color_hex}"><b>{sym}</b></font> — {status.upper()} | {strength}',
+                f'<font color="{action_hex}"><b>{sym}</b></font> — {action}',
                 styles["Heading3"],
             ))
             try:
@@ -481,6 +578,8 @@ def export_to_pdf(
                 f"Price: {_fmt_price(r.get('current_price'))} &nbsp; Change: {chg_str}",
                 styles["Normal"],
             ))
+            story.append(Paragraph(_pdf_setup_line(r), styles["Normal"]))
+            story.append(Paragraph(_pdf_plan_line(r), styles["Normal"]))
             # Zone table — all_zones is a LIST of zone dicts.
             zones = r.get("all_zones") or []
             if isinstance(zones, list) and zones:

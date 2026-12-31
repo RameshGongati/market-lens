@@ -1,11 +1,13 @@
 """Telegram delivery — send zone proximity alerts via the Bot API."""
 
 import datetime as dt
+import html
 import zoneinfo
 from typing import Any
 
 import requests
 
+from analysis.trade_plan import TARGET1_R, room_text, timeframe_text
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -65,22 +67,28 @@ def format_zone_alert(
     zone: dict[str, Any],
     distance_pct: float,
     trend: str = "",
+    plan: dict[str, Any] | None = None,
 ) -> str:
     """Build an HTML-formatted Telegram alert message for a zone approach.
 
     Uses 📈 for demand alerts and 📉 for supply alerts.
+
+    *plan* must already be matched to *zone* (``trade_plan.plan_for_zone``).
+    Text from outside is escaped: Telegram parses the message as HTML, and
+    symbols such as M&M are not valid HTML as they stand.
     """
     is_demand = zone.get("category", "demand") == "demand"
     icon = "\U0001f4c8" if is_demand else "\U0001f4c9"
     zone_label = "Demand" if is_demand else "Supply"
-    zone_type = zone.get("zone_type", "")
+    zone_type = html.escape(str(zone.get("zone_type", "")), quote=False)
     score = zone.get("odd_score", 0)
     closing = zone.get("closing_quality", "unchecked")
     closing_label = f" | {closing.title()} Close" if closing != "unchecked" else ""
     marking = zone.get("marking", "Normal")
     proximal = zone.get("proximal", 0)
     distal = zone.get("distal", 0)
-    trend_line = f"Trend: {trend}\n\n" if trend else "\n"
+    symbol = html.escape(symbol, quote=False)
+    trend_line = f"Trend: {html.escape(trend, quote=False)}\n" if trend else ""
 
     now_ist = dt.datetime.now(_IST)
     timestamp = now_ist.strftime("%I:%M %p IST | %b %d, %Y")
@@ -92,8 +100,32 @@ def format_zone_alert(
         f"Marking: {marking}\n"
         f"Proximal: ₹{proximal:,.2f}\n"
         f"Distal: ₹{distal:,.2f}\n"
-        f"{trend_line}"
+        f"{trend_line}\n"
+        f"{_plan_lines(plan)}"
         f"⏰ {timestamp}"
+    )
+
+
+def _plan_lines(plan: dict[str, Any] | None) -> str:
+    """The trade-plan block of a zone alert, or why there is no plan."""
+    if plan is None:
+        return ""
+    if not plan["ok"]:
+        reason = html.escape(plan["reason"], quote=False)
+        return f"<b>No trade plan:</b> {reason}\n\n"
+    notes = ""
+    if plan["target1_blocked"]:
+        notes += "⚠️ The opposing zone is before Target 1\n"
+    if plan["entry_reached"]:
+        notes += "ℹ️ Price has already reached the entry\n"
+    return (
+        f"<b>Trade plan</b> | {html.escape(timeframe_text(plan), quote=False)}\n"
+        f"Entry: ₹{plan['entry']:,.2f}\n"
+        f"Stop loss: ₹{plan['stop_loss']:,.2f}\n"
+        f"Target 1: ₹{plan['target1']:,.2f}\n"
+        f"Risk to reward: 1:{TARGET1_R} | Room: {room_text(plan)}\n"
+        f"{notes}"
+        "Calculated levels, not a buy/sell recommendation.\n\n"
     )
 
 

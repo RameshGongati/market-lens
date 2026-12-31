@@ -186,3 +186,38 @@ def test_out_of_order_history_still_keeps_the_newest(no_session):
     (row,) = alerts_page._feed_rows([], sent)
     assert row["sent_at"] == "2026-08-04T07:23:28"
     assert row["proximal"] == pytest.approx(2415.1)
+
+
+# ---------------------------------------------------------------------------
+# "Clear past alerts" warning
+# ---------------------------------------------------------------------------
+
+def test_clear_warning_fires_for_the_cooldown_value_settings_saves():
+    """The warning is tied to what Settings WRITES, not to a literal here.
+
+    It once tested for "once_per_zone" while Settings saved
+    "once_per_zone_ever", so it could never show. Reading the value out of
+    the Settings option table means a renamed option breaks this test.
+    """
+    import alert_monitor
+    from ui.pages import settings
+
+    ever = settings._COOLDOWN_OPTIONS["Once per zone ever"]
+    assert "can alert again" in alerts_page._clear_confirm_message(ever)
+
+    # Why it matters in that mode only: the monitor's record has no date in
+    # its key, so it is the one thing stopping the zone alerting again.
+    history: dict = {}
+    alert_monitor._record_alert("SBIN", 800.0, ever, history)
+    assert list(history) == ["SBIN_800.0"]
+    assert alert_monitor._check_cooldown("SBIN", 800.0, ever, history) is True
+
+
+def test_clear_warning_stays_silent_for_every_other_cooldown():
+    from ui.pages import settings
+
+    others = [value for label, value in settings._COOLDOWN_OPTIONS.items()
+              if label != "Once per zone ever"]
+    assert len(others) == 2            # per day, every approach
+    for value in [*others, "", "once_per_zone"]:
+        assert "can alert again" not in alerts_page._clear_confirm_message(value)

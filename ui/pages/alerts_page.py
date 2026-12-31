@@ -38,7 +38,11 @@ from datetime import date
 import streamlit as st
 
 from alerts.zone_alert_checker import check_zone_alerts
-from config.alert_settings import clear_old_zone_alerts, load_alert_config
+from config.alert_settings import (
+    COOLDOWN_EVER,
+    clear_old_zone_alerts,
+    load_alert_config,
+)
 from storage.database import get_unread_alerts
 from ui.components.panels import (
     bias_pill,
@@ -215,6 +219,21 @@ def render_alerts_page() -> None:
         _render_feed(matches, sent)
 
 
+def _clear_confirm_message(cooldown: str) -> str:
+    """Text of the "Clear past alerts" confirmation for this cooldown mode.
+
+    Under "once per zone ever" the saved record is the ONLY thing stopping a
+    zone from alerting a second time, so deleting it has a consequence the
+    other modes do not have, and the text says so.
+    """
+    msg = ("Permanently delete zone alert records from before today? "
+           "Today's alerts and all Gap-Up signal state are kept.")
+    if cooldown == COOLDOWN_EVER:
+        msg += (" Note: the cooldown is set to once per zone, so a zone "
+                "whose record is deleted can alert again.")
+    return msg
+
+
 def _render_clear_history_flow() -> None:
     """Confirm-and-delete flow for past zone alert records.
 
@@ -229,11 +248,7 @@ def _render_clear_history_flow() -> None:
     confirm_slot = st.empty()
     if st.session_state.get("al_clear_confirm"):
         cooldown = (_safe_config().get("conditions") or {}).get("cooldown", "")
-        msg = ("Permanently delete zone alert records from before today? "
-               "Today's alerts and all Gap-Up signal state are kept.")
-        if cooldown == "once_per_zone":
-            msg += (" Note: the cooldown is set to once per zone, so a zone "
-                    "whose record is deleted can alert again.")
+        msg = _clear_confirm_message(cooldown)
         with confirm_slot.container():
             with st.container(border=True):
                 st.warning(msg)

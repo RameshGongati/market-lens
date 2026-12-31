@@ -406,11 +406,12 @@ def _repair_yahoo_quotes(
 ) -> None:
     """Re-check flagged quotes against Yahoo's fast quote, updating in place.
 
-    NSE itself cannot carry this repair: as of 2026-12-31 there is no working
-    NSE per-equity quote endpoint on www.nseindia.in — /api/quote-equity is
-    edge-blocked (403), /api/equity-stockIndices is gone (404 for every
-    index), and /api/chart-databyindex returns an empty payload — while the
-    index and option-chain endpoints work. The earlier NSE-first attempt was
+    NSE does not carry this repair: as of 2026-12-31 no working NSE
+    per-equity quote endpoint was found on www.nseindia.in (none found;
+    getSymbolData not ruled out) — /api/quote-equity is edge-blocked (403),
+    /api/equity-stockIndices is gone (404 for every index), and
+    /api/chart-databyindex returns an empty payload — while the index and
+    option-chain endpoints work. The earlier NSE-first attempt was
     retired so a dead round trip per symbol stops taxing every refresh.
     A symbol whose repair returns nothing keeps its original quote: a
     possibly-stale number the log calls out beats a fabricated one.

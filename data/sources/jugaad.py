@@ -74,9 +74,10 @@ class JugaadDataSource(DataSource):
     def fetch_quote(self, symbol: str) -> dict:
         """Live per-equity quotes are unavailable — fail fast, no network.
 
-        As of 2026-12-31 there is no working NSE per-equity quote endpoint
-        on www.nseindia.in: /api/quote-equity (what jugaad's NSELive
-        stock_quote calls) is edge-blocked with a 403, and the alternatives
+        As of 2026-12-31 no working NSE per-equity quote endpoint was found
+        on www.nseindia.in (none found; getSymbolData not ruled out):
+        /api/quote-equity (what jugaad's NSELive stock_quote calls) is
+        edge-blocked with a 403, and the alternatives tried
         (/api/equity-stockIndices, /api/chart-databyindex) are gone or empty.
         NSELive itself is also broken by its hardcoded Host header
         (REFINEMENT_PLAN issue #12). Attempting the call would spend a
@@ -85,8 +86,9 @@ class JugaadDataSource(DataSource):
         is unaffected.
         """
         clean_symbol = symbol.replace(".NS", "").upper()
-        reason = ("no working NSE per-equity quote endpoint "
-                  "(quote-equity is edge-blocked, verified 2026-12-31)")
+        reason = ("no working NSE per-equity quote endpoint found "
+                  "(quote-equity is edge-blocked, checked 2026-12-31; "
+                  "getSymbolData not ruled out)")
         logger.warning("Jugaad live quote unavailable for %s: %s",
                        clean_symbol, reason)
         return {

@@ -327,6 +327,19 @@ def default_interval_label(trading_type: str) -> str:
     return _INTERVAL_TO_LABEL.get(tf["interval"], "Daily")
 
 
+def plan_timeframe(meta: FetchMeta | None) -> tuple[str, str]:
+    """``(label, history)`` of the bars actually fetched, e.g. ``("Daily", "1y")``.
+
+    Reads the USED interval, not the requested one: after an intraday
+    fallback the bars are daily, and a trade plan must not call them 15m.
+    The labels match the chart's interval selector.
+    """
+    if not meta:
+        return "", ""
+    interval = meta["used_interval"]
+    return _INTERVAL_TO_LABEL.get(interval, interval), meta["used_period"]
+
+
 def resample_to_75m(df: pd.DataFrame) -> pd.DataFrame:
     """Resample a 15-minute OHLCV DataFrame into 75-minute bars.
 

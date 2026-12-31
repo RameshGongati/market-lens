@@ -12,6 +12,16 @@ import streamlit as st
 import streamlit.components.v1 as st_components
 
 from analysis.demand_supply import DemandSupplyAnalysis
+from analysis.trade_plan import (
+    TARGET1_R,
+    TARGET2_R,
+    attach_trade_plan,
+    no_plan,
+    plan_of,
+    setup_row,
+    room_text,
+    timeframe_text,
+)
 from analysis.trend_following import TrendFollowingAnalysis
 from analysis.zone_engine.patterns import WIDE_BASE_THRESHOLD_PCT
 from config.preferences import load_preferences
@@ -20,6 +30,7 @@ from data.manager import (
     build_source_manager,
     default_interval_label,
     fetch_by_interval,
+    plan_timeframe,
 )
 from data.market_indices import INDEX_NAME_BY_TICKER, market_bias
 from data.sources.yahoo_finance import fetch_latest_daily_display_bar
@@ -267,9 +278,14 @@ def render_stock_detail(
     source_name = st.session_state.get("selected_data_source", "Yahoo Finance")
     credentials = st.session_state.get("credentials", {}).get(source_name, {})
     live_quote = _live_header_quote(symbol, exchange, source_name, credentials)
-    _render_detail_header(symbol, exchange, analysis_type, result, live_quote)
+    # The title is drawn without its BUY / SELL / WAIT badge first. The badge
+    # must describe the same zone as the Trade Plan panel, and that zone is
+    # only known once the chart panel has re-analysed the selected interval.
+    title_slot = _render_detail_header(symbol, exchange, analysis_type, result,
+                                       live_quote)
 
     if "error" in result:
+        _fill_header_title(title_slot, symbol, exchange, analysis_type, result)
         # The chart panel fetches its own interval frame (Gotcha 11), so a
         # thin history — Yahoo's newly listed index symbols carry a single
         # bar — still gets its price chart; only the analysis-driven tabs
@@ -298,6 +314,7 @@ def render_stock_detail(
         chart_df, chart_result = _render_chart_panel(
             symbol, exchange, analysis_type, result
         )
+    _fill_header_title(title_slot, symbol, exchange, analysis_type, chart_result)
 
     with tabs[1]:
         _render_overview_tab(symbol, chart_result, chart_df, analysis_type)
@@ -327,7 +344,7 @@ def render_stock_detail(
         _render_confluence_tab(chart_result)
 
     with tabs[5]:
-        _render_trade_plan(full=True)
+        _render_trade_plan(chart_result, full=True)
 
     with tabs[6]:
         if stock_id is not None:
@@ -452,6 +469,7 @@ def _render_chart_panel(
             # Re-run the same primary strategy on the interval-specific data.
             _primary = st.session_state.get("primary_strategy", "Demand/Supply Zones")
             _analyser = _make_analyser_for_chart(_primary)
+            _reanalysed = True
             try:
                 if isinstance(_analyser, DemandSupplyAnalysis):
                     _chart_result = _analyser.analyse(
@@ -464,7 +482,10 @@ def _render_chart_panel(
                     "Interval re-analysis failed for %s at %s: %s",
                     symbol, interval_label, exc,
                 )
-                _chart_result = result  # safe fallback — use dashboard result
+                # Safe fallback: the scan's zones. Copied, so that marking the
+                # plan unavailable below cannot reach the scan's own result.
+                _chart_result = dict(result)
+                _reanalysed = False
             # Preserve the live price from the dashboard quote so the header
             # caption stays accurate regardless of what the resampled close is.
             _live_price = result.get("current_price", 0.0)
@@ -473,6 +494,14 @@ def _render_chart_panel(
             for _k in ("change_pct", "change", "exchange", "stock_id"):
                 if _k in result:
                     _chart_result[_k] = result[_k]
+            # After the live price is in place. A plan belongs to the bars it
+            # came from, so the scan's plan is never shown on this interval.
+            _plan_tf = plan_timeframe(_fetch_meta)
+            if _reanalysed:
+                attach_trade_plan(_chart_result, *_plan_tf)
+            else:
+                _chart_result["trade_plan"] = no_plan(
+                    "Analysis failed at this candle interval.", *_plan_tf)
         else:
             _chart_df = None
             _chart_result = result  # safe fallback
@@ -486,7 +515,21 @@ def _render_chart_panel(
     _interval_caption = f"Candles: **{interval_label}** | Analysis recomputed at this interval"
     if chart_meta_msg:
         _interval_caption += f" | ⚠️ {chart_meta_msg}"
-    st.caption(_interval_caption)
+    cap_col, plan_col = st.columns([4, 1.4])
+    with cap_col:
+        st.caption(_interval_caption)
+    # A chart opened from the Signals page shows that signal's own stop loss
+    # and target. A second set of levels on top would leave two different
+    # stop losses on one chart, so the zone plan stays off it.
+    _from_signals = st.query_params.get("sig") == "gapup"
+    with plan_col:
+        show_plan = st.toggle(
+            "Trade plan lines", value=True, key="show_trade_plan_lines",
+            disabled=_from_signals or chart_type == "TradingView",
+            help=("Off here: this chart shows the gap signal's levels."
+                  if _from_signals else
+                  "Entry, stop loss and targets for the nearest tradeable zone."),
+        )
 
     # Rebuild trend/signal badges from the chart_result (reflects the chosen interval)
     _chart_trend = chart_result.get("trend")
@@ -546,6 +589,12 @@ def _render_chart_panel(
         df_view = _filter_by_period(display_df, selected_period)
         fig = _build_chart(symbol, df_view, chart_result, analysis_type, chart_type, full_df=chart_df, interval_label=interval_label)
         _add_gap_signal_overlay(fig, df_view, interval_label)
+        if show_plan and not _from_signals:
+            _plan = plan_of(chart_result)
+            _add_trade_plan_lines(fig, df_view, _plan)
+            if not _plan["ok"]:
+                # Otherwise a switched-on toggle with no lines looks broken.
+                st.caption(f"No trade plan at this interval: {_plan['reason']}")
         if display_has_live_index_candle:
             st.caption(
                 "Today's index candle is live display data. Zone analysis uses completed daily candles only."
@@ -590,42 +639,77 @@ def _market_status_text() -> str:
         return ""
 
 
+def _header_badge(result: dict[str, Any]) -> tuple[str, str]:
+    """(label, tone) of the verdict badge beside the symbol.
+
+    Read off ``setup_row``, so it names the side of the Trade Plan panel's
+    zone, or of the highest-scoring zone when there is no plan. It is NOT
+    ``result["status"]``: that is "neutral" for most stocks and would put a
+    WAIT badge on a page whose chart clearly shows a fresh demand zone.
+    """
+    setup = setup_row(result)
+    if setup["zone"] is None:
+        return "WAIT", "muted"
+    return setup["action"], {"BUY": "bullish", "SELL": "bearish"}.get(
+        setup["action"], "warning")
+
+
+def _header_names(symbol: str) -> tuple[str, str]:
+    """(headline, subtitle) names for the page header.
+
+    Index deep links carry the Yahoo ticker as the symbol. Headline the index
+    NAME (nobody reads ^NSEI as NIFTY 50) and demote the ticker to the
+    subtitle slot where a stock shows its company name.
+    """
+    index_name = INDEX_NAME_BY_TICKER.get(symbol)
+    return index_name or symbol, symbol if index_name else get_company_name(symbol)
+
+
+def _fill_header_title(
+    slot: Any,
+    symbol: str,
+    exchange: str,
+    analysis_type: str,
+    result: dict[str, Any] | None,
+) -> None:
+    """Draw the symbol line into *slot*; with *result*, add its badge.
+
+    Called twice per run: first with ``None`` so the name is on screen while
+    the chart loads, then with the result whose plan the page shows.
+    """
+    display_symbol, company = _header_names(symbol)
+    badge = bias_pill(*_header_badge(result)) if result is not None else ""
+    slot.markdown(
+        f"<div style='display:flex;align-items:center;gap:10px;'>"
+        f"<span style='font-size:1.75rem;font-weight:800;color:#16233A;"
+        f"letter-spacing:-0.2px;'>{html.escape(display_symbol)}</span>"
+        f"{badge}</div>"
+        f"<div style='font-size:0.86rem;color:#6B7280;margin-top:1px;'>"
+        f"{html.escape(company)} &middot; {html.escape(exchange)} &middot; "
+        f"{html.escape(analysis_type)}</div>",
+        unsafe_allow_html=True,
+    )
+
+
 def _render_detail_header(
     symbol: str,
     exchange: str,
     analysis_type: str,
     result: dict[str, Any],
     live_quote: dict[str, float] | None = None,
-) -> None:
-    """Symbol, verdict badge, live price and the page actions.
+) -> Any:
+    """Symbol, live price and the page actions.
 
-    The badge is derived from the best zone's category, not from
-    ``result["status"]`` — status is "neutral" for most stocks and would put a
-    WAIT badge on a page whose chart clearly shows a fresh demand zone.
+    Returns the placeholder holding the symbol line, so the caller can add
+    the verdict badge with ``_fill_header_title`` once it knows which result
+    the rest of the page is showing.
     """
     price = (live_quote or {}).get("price", result.get("current_price", 0.0)) or 0.0
     change = float((live_quote or {}).get("change", result.get("change", 0.0)) or 0.0)
     change_pct = float(
         (live_quote or {}).get("change_pct", result.get("change_pct", 0.0)) or 0.0
     )
-    # Index deep links carry the Yahoo ticker as the symbol. Headline the
-    # index NAME (nobody reads ^NSEI as NIFTY 50) and demote the ticker to
-    # the subtitle slot where a stock shows its company name.
-    index_name = INDEX_NAME_BY_TICKER.get(symbol)
-    display_symbol = index_name or symbol
-    company = symbol if index_name else get_company_name(symbol)
-
-    zones = [*(result.get("demand_zones") or []),
-             *(result.get("supply_zones") or [])]
-    best = max(zones, key=lambda z: z.get("odd_score", 0)) if zones else {}
-    if best.get("category") == "demand":
-        action, tone = "BUY", "bullish"
-    elif best.get("category") == "supply":
-        action, tone = "SELL", "bearish"
-    else:
-        action, tone = "WAIT", "muted"
-    if best and not best.get("is_tradeable"):
-        action, tone = "WAIT", "warning"
+    display_symbol, _company = _header_names(symbol)
 
     left, right = st.columns([3, 2])
     with left:
@@ -636,16 +720,10 @@ def _render_detail_header(
             "</span></div>",
             unsafe_allow_html=True,
         )
-        st.markdown(
-            f"<div style='display:flex;align-items:center;gap:10px;'>"
-            f"<span style='font-size:1.75rem;font-weight:800;color:#16233A;"
-            f"letter-spacing:-0.2px;'>{html.escape(display_symbol)}</span>"
-            f"{bias_pill(action, tone)}</div>"
-            f"<div style='font-size:0.86rem;color:#6B7280;margin-top:1px;'>"
-            f"{html.escape(company)} &middot; {html.escape(exchange)} &middot; "
-            f"{html.escape(analysis_type)}</div>",
-            unsafe_allow_html=True,
-        )
+        # Created inside the left column so it keeps that column's width when
+        # it is filled again later (st.empty takes its width where it is made).
+        title_slot = st.empty()
+        _fill_header_title(title_slot, symbol, exchange, analysis_type, None)
     with right:
         up = change >= 0
         colour = "#16794A" if up else "#C23B33"
@@ -675,6 +753,7 @@ def _render_detail_header(
                 st.query_params.clear()
                 st.rerun()
     st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
+    return title_slot
 
 
 def _ma_position(df: "pd.DataFrame | None", price: float, span: int,
@@ -702,11 +781,30 @@ def _ma_position(df: "pd.DataFrame | None", price: float, span: int,
         return "\u2014", "#A8A8A0"
 
 
+def _setup_zone_rows(result: dict[str, Any]) -> list[tuple[str, str]]:
+    """The Setup Summary's zone lines as (label, value) pairs.
+
+    They describe ``setup_row``'s zone: the Trade Plan panel's zone when
+    there is a plan, otherwise the highest-scoring one.
+    """
+    setup = setup_row(result)
+    zone = setup["zone"]
+    if zone is None:
+        return [("Zone", "No tradeable zone")]
+    return [
+        ("Zone", f"{setup['side']} {zone.get('zone_type', '')} "
+                 f"({setup['freshness']})"),
+        ("Zone Strength", setup["strength"]),
+        # Scale is 7, not 10 -- the ODD score has seven points available
+        # (freshness 3 + strength 2 + time 2). Showing /10 would misstate
+        # how good a 6.0 actually is.
+        ("ODD Score", f"{setup['odd']:.1f} / 7"),
+    ]
+
+
 def _render_setup_rail(result: dict[str, Any], df: "pd.DataFrame | None") -> None:
     """Setup Summary -- the read-out beside the chart."""
-    zones = [*(result.get("demand_zones") or []),
-             *(result.get("supply_zones") or [])]
-    best = max(zones, key=lambda z: z.get("odd_score", 0)) if zones else {}
+    best = setup_row(result)["zone"] or {}
     price = float(result.get("current_price") or 0.0)
 
     with st.container(border=True):
@@ -714,17 +812,10 @@ def _render_setup_rail(result: dict[str, Any], df: "pd.DataFrame | None") -> Non
         trend = (result.get("trend") or "\u2014").upper()
         kv_row("Trend", trend,
                tone={"UP": "#16794A", "DOWN": "#C23B33"}.get(trend, "#8A8F98"))
-        if best:
-            kv_row("Zone", f"{best.get('zone_type', '')} "
-                           f"({'Fresh' if best.get('is_fresh') else 'Tested'})")
-            kv_row("Zone Strength", str(best.get("zone_strength", "\u2014")))
-            # Scale is 7, not 10 -- the ODD score has seven points available
-            # (freshness 3 + strength 2 + time 2). Showing /10 would misstate
-            # how good a 6.0 actually is.
-            kv_row("ODD Score", f"{best.get('odd_score', 0):.1f} / 7")
-        else:
-            kv_row("Zone", "No tradeable zone")
-        kv_row("RR (Min)", pending="p2")
+        for label, value in _setup_zone_rows(result):
+            kv_row(label, value)
+        plan = plan_of(result)
+        kv_row("RR (Min)", room_text(plan) if plan["ok"] else "No Trade")
 
         ema_txt, ema_col = _ma_position(df, price, 20, True)
         sma_txt, sma_col = _ma_position(df, price, 50, False)
@@ -745,23 +836,41 @@ def _render_setup_rail(result: dict[str, Any], df: "pd.DataFrame | None") -> Non
                if best else "\u2014")
 
 
-def _render_trade_plan(full: bool = False) -> None:
-    """Quick Trade Plan -- every field is Phase 2 (M1).
+def _render_trade_plan(result: dict[str, Any], full: bool = False) -> None:
+    """Trade Plan panel: the levels from ``analysis.trade_plan``, or why not.
 
-    Rendered with real labels and explicit pending markers rather than
-    omitted, so the layout is settled and the missing inputs stay visible.
-    Nothing here is estimated: an invented entry or stop is worse than a
-    blank one.
+    Shows the same plan object the chart draws. Without a plan it prints
+    "No Trade" and the reason instead of blank or estimated prices.
     """
+    plan = plan_of(result)
     with st.container(border=True):
         section_title("Trade Plan" if full else "Quick Trade Plan")
-        for label in ("Entry Zone", "Stop Loss", "Target 1", "Target 2",
-                      "Risk / Reward", "Position Size"):
-            kv_row(label, pending="p2")
+        kv_row("Timeframe", timeframe_text(plan))
+        if not plan["ok"]:
+            kv_row("Plan", "No Trade", tone=_CHART_DOWN_COLOR)
+            st.caption(plan["reason"])
+            return
+        kv_row("Zone", f"{plan['category'].title()} {plan['zone_type']} "
+                       f"(ODD {_fmt_zone_score(plan['odd_score'])})")
+        kv_row("Entry Type", plan["entry_type"])
+        kv_row("Entry", f"{plan['entry']:,.2f}")
+        kv_row("Stop Loss", f"{plan['stop_loss']:,.2f}", tone=_CHART_DOWN_COLOR)
+        kv_row("Target 1", f"{plan['target1']:,.2f}", tone=_CHART_UP_COLOR)
+        kv_row("Target 2", f"{plan['target2']:,.2f}", tone=_CHART_UP_COLOR)
+        kv_row("Risk : Reward", f"1:{TARGET1_R} and 1:{TARGET2_R}")
+        kv_row("Room", room_text(plan),
+               tone=_AVOID_FLAG_COLOR if plan["target1_blocked"] else "")
+        kv_row("Position Size", pending="p6")
+        if plan["target1_blocked"]:
+            st.warning("The opposing zone sits before Target 1.")
+        if plan["entry_reached"]:
+            st.info("Price has already reached the entry.")
         if full:
             st.caption(
-                "Entry, stop, targets and position sizing are Phase 2 (M1) "
-                "and Phase 6 (M31). No values are estimated here."
+                f"Entry and stop loss sit {plan['buffer']:,.2f} outside the zone "
+                f"lines (0.1 x ATR 14 of {plan['atr']:,.2f}). Risk is "
+                f"{plan['risk']:,.2f} per share. Calculated levels, not a "
+                "buy/sell recommendation."
             )
 
 
@@ -774,7 +883,7 @@ def _render_overview_tab(
     with a:
         _render_setup_rail(result, df)
     with b:
-        _render_trade_plan()
+        _render_trade_plan(result)
     with c:
         with st.container(border=True):
             section_title("Key Levels")
@@ -1066,6 +1175,51 @@ def _add_gap_signal_overlay(fig, df_view, interval_label: str) -> None:
     except Exception:
         # the overlay is decorative; never let it break the chart
         return
+
+
+# (plan key, label, colour, dash). Entry is dark, not blue: the EMA 20 line and
+# the CONFIRMED flag are already blue.
+_PLAN_LINES = (
+    ("entry", "Entry", "#16233A", "solid"),
+    ("stop_loss", "Stop loss", _CHART_DOWN_COLOR, "solid"),
+    ("target1", f"Target 1 (1:{TARGET1_R})", _CHART_UP_COLOR, "solid"),
+    ("target2", f"Target 2 (1:{TARGET2_R})", _CHART_UP_COLOR, "dash"),
+)
+
+
+def _add_trade_plan_lines(fig: go.Figure, df: pd.DataFrame,
+                          plan: dict[str, Any]) -> None:
+    """Draw the plan's entry, stop loss and targets across the visible bars.
+
+    Labels go at the LEFT end, inside the plot: zone labels occupy the right
+    edge and Fibonacci labels end where the first bar begins, so neither can
+    be overprinted. Lines stop at the last bar for the same reason.
+    """
+    if not plan.get("ok") or df.empty:
+        return
+    x0, x1 = df.index[0], df.index[-1]
+
+    # A narrow zone on a long chart puts all four lines within a few pixels.
+    # Spacing is measured on what the axis will show, lines included.
+    prices = [plan[key] for key, *_rest in _PLAN_LINES]
+    span = max(float(df["High"].max()), *prices) - min(float(df["Low"].min()), *prices)
+    label_y = _stagger_label_positions([{"mid": p} for p in prices], span * 0.05)
+
+    for (_key, label, colour, dash), price, y in zip(_PLAN_LINES, prices, label_y):
+        fig.add_shape(
+            type="line", xref="x", yref="y",
+            x0=x0, x1=x1, y0=price, y1=price,
+            line={"color": colour, "width": 1.6, "dash": dash},
+            row=1, col=1,
+        )
+        fig.add_annotation(
+            x=x0, y=y, xref="x", yref="y",
+            xanchor="left", yanchor="middle", xshift=4,
+            text=f"{label} {price:,.2f}", showarrow=False,
+            font={"color": colour, "size": 11},
+            bgcolor="rgba(255,255,255,0.88)",
+            row=1, col=1,
+        )
 
 
 def _gap_overlay_levels(df: pd.DataFrame, sig) -> tuple[float, float] | None:

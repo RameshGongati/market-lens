@@ -30,8 +30,8 @@ from config.preferences import SCAN_PROGRESS_STYLE_OPTIONS, load_preferences
 # Phase labels shown under a pending value. Keyed by the roadmap phase that
 # supplies the data — see docs/requirements.md.
 PENDING_PHASES: dict[str, str] = {
-    "p2": "Phase 2 · entry/stop/target",
     "p3": "Phase 3 · multi-timeframe",
+    "p6": "Phase 6 · position sizing",
     "p7": "Phase 7 · sector context",
     "new": "not yet built",
 }
@@ -346,6 +346,47 @@ def _page_window(current: int, pages: int, span: int = 1) -> list[int | None]:
     return slots
 
 
+def _page_state(total: int, key: str, default_size: int) -> tuple[int, int, int]:
+    """``(per_page, pages, page)`` for the table named *key*.
+
+    The ONE reading of the two session keys, shared by :func:`page_slice` and
+    :func:`pagination_bar` so the rows and the caption under them agree.
+
+    ``{key}_size`` and ``{key}_page`` are plain session values, deliberately
+    NOT widget keys. Streamlit throws away the state of any widget that a run
+    does not draw (Gotcha 29), and the rows-per-page selector is not drawn
+    when the user is on another page, or when a run ends early. Kept under a
+    widget key, the chosen size was lost at the next click of a page arrow.
+    """
+    per_page = st.session_state.get(f"{key}_size") or default_size
+    try:
+        per_page = max(1, int(per_page))
+    except (TypeError, ValueError):
+        per_page = default_size
+    pages = max(1, (total + per_page - 1) // per_page)
+    try:
+        page = int(st.session_state.get(f"{key}_page", 1))
+    except (TypeError, ValueError):
+        page = 1
+    return per_page, pages, min(max(1, page), pages)
+
+
+def _go_to_page(key: str, page: int) -> None:
+    """Button callback: show *page* of the table named *key*.
+
+    A callback runs BEFORE the next script run, so the page is already set
+    when the table is sliced. The buttons used to set it mid-run and call
+    ``st.rerun()``, which ended the run before the widgets drawn after them
+    existed and so discarded their state.
+    """
+    st.session_state[f"{key}_page"] = page
+
+
+def _store_page_size(key: str) -> None:
+    """Selector callback: copy the picked size to the lasting ``{key}_size``."""
+    st.session_state[f"{key}_size"] = st.session_state[f"{key}_size_pick"]
+
+
 def page_slice(
     total: int, key: str, default_size: int = 25,
 ) -> tuple[int, int]:
@@ -360,12 +401,8 @@ def page_slice(
     the stored page past the end — the caller would then slice an empty window
     and show a blank table with no indication why.
     """
-    page_key, size_key = f"{key}_page", f"{key}_size"
-    st.session_state.setdefault(page_key, 1)
-    per_page = st.session_state.get(size_key, default_size)
-    pages = max(1, (total + per_page - 1) // per_page)
-    page = min(max(1, int(st.session_state.get(page_key, 1))), pages)
-    st.session_state[page_key] = page
+    per_page, _pages, page = _page_state(total, key, default_size)
+    st.session_state[f"{key}_page"] = page
     return (page - 1) * per_page, min(page * per_page, total)
 
 
@@ -380,11 +417,12 @@ def pagination_bar(
     Layout follows the design: a "Showing X to Y of N results" caption on the
     left, numbered pages in the middle, and a rows-per-page selector on the
     right. Call :func:`page_slice` with the same ``key`` to get the rows.
+
+    Nothing here calls ``st.rerun()``: the page buttons and the selector use
+    callbacks, so every widget on the page is still drawn in the run a click
+    happens in and keeps its state (Gotcha 29).
     """
-    page_key, size_key = f"{key}_page", f"{key}_size"
-    per_page = st.session_state.get(size_key, default_size)
-    pages = max(1, (total + per_page - 1) // per_page)
-    page = min(max(1, int(st.session_state.get(page_key, 1))), pages)
+    per_page, pages, page = _page_state(total, key, default_size)
 
     # Clear the table's horizontal scrollbar, which sits directly above and
     # was being overlapped by the buttons.
@@ -418,10 +456,9 @@ def pagination_bar(
         # Arrows share the strip so the control reads as one unit.
         cells = st.columns(len(slots) + 2, gap="small")
         with cells[0]:
-            if st.button("‹", key=f"{key}_prev", disabled=page <= 1,
-                         use_container_width=True, help="Previous page"):
-                st.session_state[page_key] = page - 1
-                st.rerun()
+            st.button("‹", key=f"{key}_prev", disabled=page <= 1,
+                      use_container_width=True, help="Previous page",
+                      on_click=_go_to_page, args=(key, page - 1))
         for slot, col in zip(slots, cells[1:-1]):
             with col:
                 if slot is None:
@@ -432,15 +469,14 @@ def pagination_bar(
                 elif slot == page:
                     st.button(str(slot), key=f"{key}_p{slot}",
                               use_container_width=True, type="primary")
-                elif st.button(str(slot), key=f"{key}_p{slot}",
-                               use_container_width=True):
-                    st.session_state[page_key] = slot
-                    st.rerun()
+                else:
+                    st.button(str(slot), key=f"{key}_p{slot}",
+                              use_container_width=True,
+                              on_click=_go_to_page, args=(key, slot))
         with cells[-1]:
-            if st.button("›", key=f"{key}_next", disabled=page >= pages,
-                         use_container_width=True, help="Next page"):
-                st.session_state[page_key] = page + 1
-                st.rerun()
+            st.button("›", key=f"{key}_next", disabled=page >= pages,
+                      use_container_width=True, help="Next page",
+                      on_click=_go_to_page, args=(key, page + 1))
 
     with right:
         lbl, sel = st.columns([1.1, 1])
@@ -451,10 +487,16 @@ def pagination_bar(
                 unsafe_allow_html=True,
             )
         with sel:
+            # The widget has its own key and only REPORTS a pick; the size
+            # itself lives in {key}_size (see _page_state). When the widget
+            # was not drawn for a while and comes back with no state, it
+            # starts from the size still in force, not from the default.
+            shown = per_page if per_page in sizes else default_size
             st.selectbox(
                 "Rows per page", sizes,
-                index=sizes.index(default_size) if default_size in sizes else 0,
-                key=size_key, label_visibility="collapsed",
+                index=sizes.index(shown) if shown in sizes else 0,
+                key=f"{key}_size_pick", label_visibility="collapsed",
+                on_change=_store_page_size, args=(key,),
             )
 
 

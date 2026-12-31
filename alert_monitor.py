@@ -16,6 +16,7 @@ import time
 from datetime import date, datetime, timedelta
 
 from analysis.demand_supply import DemandSupplyAnalysis
+from analysis.trade_plan import build_trade_plan, plan_for_zone
 from alerts import gap_alerts
 from alerts.telegram import format_zone_alert, send_to_all_recipients
 from alerts.zone_alert_checker import AlertMatch
@@ -23,7 +24,9 @@ from config.alert_settings import (
     ZONE_ALERT_RETENTION_DAYS, clear_old_zone_alerts, load_alert_config,
     save_alert_config,
 )
-from data.manager import DataSourceManager, fetch_for_trading_type
+from data.manager import (
+    DataSourceManager, fetch_for_trading_type, plan_timeframe,
+)
 from utils.helpers import get_nse_batch_stocks, load_predefined_watchlists
 from utils.market_hours import (
     get_current_ist_time, has_holidays_for_year, is_market_open, is_trading_day,
@@ -182,7 +185,7 @@ def _run_cycle(config: dict) -> int:
             break
         try:
             fetch_symbol = f"{symbol}.NS"
-            hist, _ = fetch_for_trading_type(
+            hist, fetch_meta = fetch_for_trading_type(
                 fetch_symbol, "Short-term Trading", fetch_fn=ds.get_history
             )
             if hist is None or hist.empty:
@@ -193,6 +196,7 @@ def _run_cycle(config: dict) -> int:
             if not price or price <= 0:
                 continue
             trend = result.get("trend", "")
+            plan = build_trade_plan(result, *plan_timeframe(fetch_meta))
 
             for zone_key, category in (
                 ("nearest_demand", "demand"),
@@ -227,6 +231,7 @@ def _run_cycle(config: dict) -> int:
                     symbol, price, zone,
                     distance_pct=round(max(distance, 0), 2),
                     trend=trend,
+                    plan=plan_for_zone(plan, zone),
                 )
                 result_send = send_to_all_recipients(bot_token, recipients, msg)
                 if result_send["sent"]:

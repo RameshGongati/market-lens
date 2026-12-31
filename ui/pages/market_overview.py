@@ -23,6 +23,7 @@ import html
 
 import streamlit as st
 
+from analysis.trade_plan import TARGET1_R, plan_of
 from data import market_heatmap as mh
 from data.market_indices import INDEX_TICKERS, fetch_all_indices, fetch_index_snapshot, market_bias
 from config.preferences import load_preferences
@@ -756,7 +757,8 @@ def _render_selected_stock(results: dict[str, dict]) -> None:
         kv_row("Setup Status", best.get("entry_recommendation", "—"))
     else:
         kv_row("Zone", "No zone detected")
-    kv_row("R:R (Target 1)", pending="p2")
+    plan = plan_of(res)
+    kv_row("R:R (Target 1)", f"1:{TARGET1_R}" if plan["ok"] else "No Trade")
 
     if st.button("View full analysis", key="mo_view_full",
                  use_container_width=True):

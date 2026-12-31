@@ -258,23 +258,34 @@ but is deliberately **not called** from `filter_zones()` — see Gotcha 7 in
 
 ---
 
-## Phase 2 — Trade Computation (All TODO)
+## Phase 2 — Trade Computation (#13 and #14 DONE, #15 display only, #16 TODO)
 
-### #13 M1 — Entry / Stop-Loss / Target
+### #13 M1 — Entry / Stop-Loss / Target (DONE — 2026-12-31)
 
 Entry near proximal, SL near distal, target at 2R minimum. "Slightly" buffer defined by M7 (below).
 
-### #14 M7 — Volatility Buffer
+**Built in `analysis/trade_plan.py`, the single source** for the chart lines, the Trade Plan panel, the scan table, the exports and the Telegram zone alert:
+
+- Demand: entry = proximal + buffer, stop loss = distal - buffer. Supply is the mirror image. Target 1 = 2 x risk, Target 2 = 3 x risk.
+- Zone used: the tradeable zone nearest to the current price.
+- Room = distance from entry to the nearest displayed opposing proximal, in multiples of risk. Flagged when that zone is strictly before Target 1.
+- No plan, with a reason, for: no displayed or tradeable zone, score below 5, price beyond the distal (M46, so slightly before the stop loss), no usable ATR, a zone without height, a target below zero.
+- Price inside the zone keeps the plan and says the entry has been reached.
+- Every plan names its timeframe and history, e.g. `Daily (1y of bars)`.
+
+### #14 M7 — Volatility Buffer (DONE — 2026-12-31)
 
 ATR-based buffer: `0.1 * ATR(14)` default. Named constant `_BUFFER_ATR_MULTIPLIER`. Applied to entry and SL prices.
 
-### #15 M29 — Entry Types 1/2/3 Mechanics
+In `analysis/trade_plan.py`. The ATR is `gap_signals.wilder_atr` over the same completed bars the zones were detected on, returned by the analysis as `atr14`. Needs 15 bars.
+
+### #15 M29 — Entry Types 1/2/3 Mechanics (display DONE — 2026-12-31, mechanics TODO)
 
 - Type 1: Set-and-forget at proximal (score 7 — all odds aligned)
 - Type 2: Close+open inside zone confirms (score 5-6)
 - Type 3: Wait for departure and return
 
-Currently `entry_recommendation()` returns text labels but has no mechanical Type 2/3 detection logic.
+The Trade Plan panel shows the `entry_recommendation()` label. There is still no mechanical Type 2/3 detection logic: nothing checks for the close and open inside the zone, or for a departure and return.
 
 ### #16 M50 — Refine Wide HTF Zone
 
@@ -556,8 +567,9 @@ native Stop is used because a custom in-page button cannot work — the loop
 blocks the script, so the page never processes the click.
 
 **Placeholders** carry their real label and name the phase that will fill
-them, never a zero: entry/stop/target and risk-reward (Phase 2), HTF/ITF trend
-(Phase 3), everything sector-related (Phase 7).
+them, never a zero: HTF/ITF trend (Phase 3), position size (Phase 6), everything
+sector-related (Phase 7). Entry, stop loss, targets and risk-reward are no longer
+placeholders (#13).
 
 ---
 

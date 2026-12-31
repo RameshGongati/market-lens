@@ -12,7 +12,7 @@ A separate **Chart Pattern Scanner** sits alongside the GTF engine — triangles
 - **Storage:** SQLite (`~/.market-lens/market_lens.db`, 7 tables) for watchlists, analysis results, alerts, notes, the last-scan snapshot and the pattern-scan cache; JSON (`~/.market-lens/user_preferences.json`) for preferences
 - **Alerts:** Telegram Bot API, config in `config/alert_config.json` (gitignored — holds the bot token)
 - **Export:** openpyxl (Excel), reportlab (PDF)
-- **Tests:** pytest (650 tests across 34 files)
+- **Tests:** pytest (706 tests across 36 files)
 - **Dependency note:** `jugaad-data` is installed in the venv but MISSING from `requirements.txt` — a fresh `pip install -r requirements.txt` breaks the Jugaad source. Research-only deps (matplotlib, mplfinance, python-docx) live in `requirements-research.txt` and are NOT needed to run the app
 
 ## Repo Structure
@@ -23,6 +23,12 @@ analysis/
   base.py                       # BaseAnalysis ABC, Status/Strength types
   demand_supply.py              # Orchestrator: detection → scoring → filtering → enrichment
   trend_following.py            # SMA 50/200 golden/death cross strategy
+  trade_plan.py                 # M1/M7 entry, stop loss, targets, room to the opposing zone —
+                                #   SINGLE SOURCE for the chart lines, Trade Plan panel, scan
+                                #   table, exports and Telegram zone alert. Pure; never writes to
+                                #   a zone. Misleading cases return no plan + reason (Gotcha 36).
+                                #   Also owns setup_zone / setup_row: the ONE zone a stock's
+                                #   summary describes (the plan's zone, else the highest score)
   short_term.py                 # Legacy single-axis module; only _compute_rsi still used (chart RSI subplot)
   long_term.py, intraday.py     # Legacy single-axis modules — no importers, kept pending review
   zone_engine/                  # Core GTF engine (all zone detection lives here)
@@ -51,7 +57,8 @@ analysis/
     flag_pennant.py             #   Bull/bear flags and pennants
     double_patterns.py          #   Double top / double bottom
 alerts/
-  telegram.py                   # Telegram delivery + HTML message formatting
+  telegram.py                   # Telegram delivery + HTML message formatting (zone alerts carry
+                                #   the trade plan, or the reason there is none)
   zone_alert_checker.py         # Scans cached results for zone-proximity matches
   manager.py                    # check_and_trigger_alerts: writes signal rows to the alerts table
                                 #   (needs a real stock_id, so index/F&O scans never persist)
@@ -134,14 +141,20 @@ data/
   sources/yahoo_finance.py      # Working source; unadjusted prices (auto_adjust=False)
   sources/jugaad.py             # Working source for HISTORY (NSE direct, UTC->IST dates, 30s
                                 #   timeout); its live fetch_quote fails fast — no working NSE
-                                #   per-equity quote endpoint as of 2026-12-31
+                                #   per-equity quote endpoint found as of 2026-12-31
+                                #   (none found; getSymbolData not ruled out)
   stock_list.json               # 2,374 NSE stocks
   predefined_watchlists.json    # NIFTY50, BANKNIFTY, F&O index watchlists
 ui/
   components/panels.py          # Shared surfaces: stat_card, filter_chip, kv_row,
                                 #   page_title, panel_head, bias_pill,
-                                #   scan_progress (5 styles), page_slice/pagination_bar, SVG icons
-  components/stock_detail.py    # Chart page: 7 tabs + Setup Summary / Trade Plan rail
+                                #   scan_progress (5 styles), page_slice/pagination_bar, SVG icons.
+                                #   Pagination keeps {key}_size / {key}_page as PLAIN session
+                                #   values and uses callbacks, never st.rerun() (Gotcha 29)
+  components/stock_detail.py    # Chart page: 7 tabs + Setup Summary / Trade Plan rail. Trade-plan
+                                #   lines have a toggle and are never drawn on a ?sig=gapup chart.
+                                #   The header badge is filled AFTER the chart panel, from the
+                                #   interval's own result, so it agrees with the Trade Plan panel
   components/stock_card.py      # build_detail_url() deep-link builder (live).
                                 #   render_stock_card grid is UNREACHABLE — see Gotcha 22
   components/sidebar.py         # Two-axis control panel, market status, watchlist picker,
@@ -165,7 +178,9 @@ ui/
   pages/market_heatmap.py       # Full heatmap page: group grid + per-group stock tiles,
                                 #   st.cache_data quotes (15min groups / 5min stocks),
                                 #   scan-setup overlay applied OUTSIDE the cache
-  pages/analysis_results.py     # Scan results: cards, filters, ranked table, View links;
+  pages/analysis_results.py     # Scan results: cards, filters, ranked table (with Entry, Stop
+                                #   Loss, Target 1; RR (Min) = room to opposing zone), View links.
+                                #   One zone per row: every zone column comes from setup_row;
                                 #   executes the scan and saves the latest_analysis_snapshot
   pages/alerts_page.py          # Zone-proximity matches + Telegram alert history.
                                 #   "Clear past alerts" (confirm step) permanently deletes zone
@@ -222,7 +237,7 @@ utils/
   logger.py                     # File + console logging
 watchlist/manager.py            # Business-rule layer over DB (limits, uniqueness)
 watchlist/models.py             # Watchlist & Stock dataclasses
-tests/                          # 34 test files, 650 tests
+tests/                          # 36 test files, 706 tests
 ```
 
 ## Running Locally
@@ -303,7 +318,7 @@ A market/sector heatmap dashboard: 20 index/sector groups (`data/market_heatmap.
 
 - **Tiles are real URL navigations** (`<a target='_self'>` to `?heatmap_group=<id>&heatmap_view=Group Stocks`), which can start a FRESH Streamlit session. Three restore mechanisms make that survivable: `init_session_state()` seeds 11 keys from saved preferences; an empty `analysis_results` is restored from the single-row `latest_analysis_snapshot` SQLite table (written by the results page after each scan); and the heatmap query-param handler uses an idempotency tuple `_hm_qp_last = (group, view)` — not a one-shot flag — so tile-to-tile navigation re-fires but a plain rerun does not clobber in-page selections.
 - **Quotes and scan overlays are cached separately.** Group tiles use `@st.cache_data(ttl=900)`, stock tiles `ttl=90` (plus a cache-version salt so a deploy busts already-cached quotes); the scan-setup counts are layered on AFTER the cache (`_overlay_setup_counts`), so a fresh scan updates setups without invalidating quotes.
-- **Quotes are repaired, not trusted.** Yahoo's current-session daily row can carry `Close=NaN` for the whole market in the evening (Gotcha 16); such quotes are completed from Yahoo intraday against the last valid close, or marked unavailable — never computed from two old sessions (that is how a stock that fell showed as a top gainer). Displayed top movers are additionally revalidated through `_repair_yahoo_quotes` via Yahoo's fast quote — NSE cannot carry this: there is NO working NSE per-equity quote endpoint as of 2026-12-31 (/api/quote-equity edge-blocked 403, /api/equity-stockIndices gone, /api/chart-databyindex empty, while index/chain endpoints work), so the old NSE-first attempt and its circuit breaker were retired. On a whole-market NaN-close evening the missing closes are completed in ONE batched intraday download (5m, with a 15m retry for whatever the first batch missed) and logged as a single summary line — the per-symbol loop cost ~14s per refresh on such evenings.
+- **Quotes are repaired, not trusted.** Yahoo's current-session daily row can carry `Close=NaN` for the whole market in the evening (Gotcha 16); such quotes are completed from Yahoo intraday against the last valid close, or marked unavailable — never computed from two old sessions (that is how a stock that fell showed as a top gainer). Displayed top movers are additionally revalidated through `_repair_yahoo_quotes` via Yahoo's fast quote — NSE does not carry this: no working NSE per-equity quote endpoint was found as of 2026-12-31 (none found; getSymbolData not ruled out — /api/quote-equity edge-blocked 403, /api/equity-stockIndices gone, /api/chart-databyindex empty, while index/chain endpoints work), so the old NSE-first attempt and its circuit breaker were retired. On a whole-market NaN-close evening the missing closes are completed in ONE batched intraday download (5m, with a 15m retry for whatever the first batch missed) and logged as a single summary line — the per-symbol loop cost ~14s per refresh on such evenings.
 - **Sector tiles can be a basket average, not the index.** When Yahoo's index ticker is missing/not-ok, the tile falls back to an unweighted mean of up to 60 constituents' `change_pct` (`source="basket"` is the only signal). NIFTY200/NIFTY500 tiles are backed by the F&O watchlist by design (`note="F&O coverage"`). Note the division of labour with `market_indices.py`: sector indices live ONLY in `market_heatmap.py` (which papers over Yahoo gaps with the basket), while `market_indices.py` covers only option-enabled index underlyings and papers over Yahoo gaps with a live NSE quote instead — same problem, two different fallbacks.
 
 ## Dropped Rules
@@ -316,7 +331,7 @@ A market/sector heatmap dashboard: 20 index/sector groups (`data/market_heatmap.
 
 ## Next Pending Rules
 
-Phase 2 (M1 — entry/stop-loss/target) is the next phase. Nothing in Phase 1 remains.
+Phase 1 is complete. In Phase 2, M1 (entry/stop loss/targets) and M7 (ATR buffer) are done in `analysis/trade_plan.py`; M29's Type 2/3 entry mechanics and M50 remain.
 
 See `docs/requirements.md` for the cross-checked GTF roadmap (Phases 1-8) and `docs/REFINEMENT_PLAN.md` for the prioritized implementation plan.
 
@@ -380,7 +395,7 @@ After completing any task from `docs/requirements.md`, update both `docs/require
 
 28. **Worktree branch warning:** This repo uses worktrees. Always commit to named feature branches (e.g., `feature/demand-supply-refinement`), never to `claude/wizardly-*` worktree branches. Never stage the `.claude/` directory. Git commands must use WSL bash: `wsl -d Ubuntu -- bash -lc "cd /home/gongati/projects/market-lens && ..."`. Commit messages containing apostrophes break BOTH layers: the heredoc alone is not enough, because `wsl -- bash -c '...'` is itself single-quoted and an apostrophe inside terminates it, silently truncating the message at that word. Write the message to a file and use `git commit -F <file>`.
 
-29. **Streamlit DISCARDS the state of any widget not instantiated during a run.** A button that calls `st.rerun()` ends the script; every widget below it is never created, so its state is garbage-collected and the next run starts it from its default. On the Reports page the refresh buttons render above the `Only F&O` toggle, so pressing Refresh silently reset the universe from 208 stocks back to the default watchlist — it looked like the refresh was rewriting the selection. Two defences, both in use: instantiate the toggles BEFORE the buttons even when they appear below them (create the column rows up front and write into them out of order), and do not call `st.rerun()` at all when the page re-reads its data further down the same run. `_seed_result_filters` in `pattern_results.py` shows the third option — `setdefault` every key on every run, which self-heals.
+29. **Streamlit DISCARDS the state of any widget not instantiated during a run.** A button that calls `st.rerun()` ends the script; every widget below it is never created, so its state is garbage-collected and the next run starts it from its default. On the Reports page the refresh buttons render above the `Only F&O` toggle, so pressing Refresh silently reset the universe from 208 stocks back to the default watchlist — it looked like the refresh was rewriting the selection. Two defences, both in use: instantiate the toggles BEFORE the buttons even when they appear below them (create the column rows up front and write into them out of order), and do not call `st.rerun()` at all when the page re-reads its data further down the same run. `_seed_result_filters` in `pattern_results.py` shows the third option — `setdefault` every key on every run, which self-heals. The shared pagination bar hit the same trap twice over: its page buttons called `st.rerun()` above the rows-per-page selector, so choosing 100 rows and pressing the next arrow showed rows 21-40 at the default size. It now uses the fourth option: buttons and selector act through `on_click` / `on_change` callbacks (which run before the script, so nothing ends a run early), and the chosen size lives in a plain session key that the selector only reports into, so it also survives visiting another page.
 
 30. **`st.empty()` inherits the width of whatever container is open when it is CREATED**, not where its content ends up. `_refresh()` was called from inside `with c1:`, one third of the header's right-hand column, so the standalone progress card — built for `min(720px, 100%)` — laid out in a 117px strip and wrapped every word to one character per line. Buttons inside columns must only RECORD a request; the page body performs it. Measured after the move: 117px → 1130px container, card at its intended 720px.
 
@@ -393,6 +408,8 @@ After completing any task from `docs/requirements.md`, update both `docs/require
 34. **The Research Engine is architecturally separate, including its storage.** Its SQLite lives at `~/.market-lens/research_engine.db` (never in `market_lens.db`); `ui/pages/research_page.py` reads ONLY `research_engine.store`/`importer` (file/DB readers) and must never import `research_engine.harness`. The sidebar item "Research ↗" is an `<a target="_blank">` to `?research=1` (native buttons can't open tabs) — a new tab is a separate Streamlit session, which is the point: the dashboard keeps working in the original tab. Trade Candidates there are HISTORICAL backtest decisions with outcomes, labelled research classifications (TAKE candidate / WAIT / WATCH / REDUCE SIZE / AVOID / NO TRADE), never buy/sell recommendations, and are not surfaced on the main dashboard until out-of-sample validation passes.
 
 35. **"F&O universe" and "F&O Stocks" are different things on the Reports page.** The first is the `Only F&O` toggle; the second is a predefined watchlist that happens to hold the same 208 symbols. With the toggle off the page falls back to the sidebar watchlist and labels it with that watchlist's own name, so a user whose watchlist is already `F&O Stocks` sees 208 either way and the toggle looks broken. It is not — check which label is showing before debugging. Related: the earnings cache is valid for one CALENDAR DAY, so the first visit each morning legitimately shows an empty table and a prompt to refresh.
+
+36. **A trade plan belongs to the bars it came from.** `build_trade_plan` reads the zones, `current_price` and `atr14` off one analysis result, so call `attach_trade_plan` AFTER the live price is written to that result. Two surfaces can differ without a bug: the scan loads 1y of daily bars and the chart 5y, so the chart may see an older zone (3 of 50 large caps had different levels). `timeframe_text` prints the history for that reason. One zone per stock: the scan table (with its sort, Status/Strength filters and the sidebar screener's score/strength/proximity test), the exports and the chart page's header badge and Setup rail all take their zone from `trade_plan.setup_row`, which is the plan's zone when there is a plan and the highest-scoring zone only when there is none. Never pick `max(zones, key=odd_score)` on a new surface. The dashboard (top opportunities, bullish/bearish lists, breadth, the selected-stock card) and the heatmap setup label still use the old highest-score or first-side rule, by decision. Alerts fire for zones the plan is not about: always pass the plan through `plan_for_zone`, or a supply alert carries a demand entry. Yahoo prices are 32-bit; compare them to the paisa.
 
 ## Critical Instruction
 

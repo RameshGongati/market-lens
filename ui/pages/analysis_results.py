@@ -6,8 +6,12 @@ the dashboard; it now has its own page so the dashboard can be a market view.
 The scan itself is unchanged — this page calls ``dashboard.run_scan``, which
 is the same loop that used to live in ``render_dashboard``.
 
-**Placeholders.** Risk/Reward needs Phase 2 (M1), so the RR column is kept
-but shows a muted placeholder until entry, stop and target logic exists.
+One zone per row. Entry, Stop Loss, Target 1 and RR (Min) come from each
+result's trade plan (``analysis.trade_plan``), and Zone, Zone Status, ODD,
+Strength, Confirmation and Action describe that SAME zone, picked by
+``trade_plan.setup_row``. Only a stock without a plan falls back to its
+highest-scoring zone. Sorting, the Status / Strength filters and the summary
+cards all read the row, so they cannot disagree with what the table shows.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ import html
 
 import streamlit as st
 
+from analysis.trade_plan import plan_of, room_text, setup_row
 from storage.database import save_latest_analysis_snapshot
 from ui.components.stock_card import build_detail_url
 from ui.components.panels import (
@@ -49,7 +54,10 @@ _VALID_SETUP_SCORE = 5.0
 _WATCH_SETUP_SCORE = 3.5
 
 _STATUS_OPTIONS = ["All statuses", "Bullish", "Bearish", "Neutral"]
-_STRENGTH_OPTIONS = ["All strengths", "Strong", "Medium", "Weak"]
+# The Strength column shows the zone's own label, so the filter offers those
+# labels. It used to offer the engine's Strong / Medium / Weak verdict, two of
+# which no row can ever show.
+_STRENGTH_OPTIONS = ["All strengths", "Very Strong", "Strong", "Normal"]
 _SORT_OPTIONS = [
     "ODD Score (High to Low)",
     "ODD Score (Low to High)",
@@ -308,30 +316,6 @@ def _render_summary_cards(results: dict[str, dict]) -> None:
                   tone="bullish" if quality == "High" else "warning")
 
 
-def _zoneless_row(sym: str, res: dict) -> dict:
-    """A row for a stock the scan reached but found no tradeable zone in.
-
-    Not an error — these usually detected zones that ``filter_zones`` then
-    dropped (price sitting between them, or every zone below the 5.0 display
-    floor). It still belongs in the results table as a neutral / wait row.
-    """
-    return {
-        "symbol": sym,
-        "company": get_company_name(sym),
-        "exchange": res.get("exchange", "NSE"),
-        "price": float(res.get("current_price") or 0.0),
-        "trend": (res.get("trend") or "—").upper(),
-        "bias": "Neutral",
-        "zone": "—",
-        "freshness": "—",
-        "odd": 0.0,
-        "strength": "—",
-        "confirmation": "None",
-        "rr": None,
-        "tradeable": False,
-    }
-
-
 def _row_data(results: dict[str, dict]) -> list[dict]:
     """One row per scanned stock — including those with no zones.
 
@@ -341,37 +325,30 @@ def _row_data(results: dict[str, dict]) -> list[dict]:
     no rows for them, so the count could never be reconciled and filtering
     Status to "Neutral" returned nothing. A scanned stock is a result even
     when the result is "nothing found" — that is exactly what the Neutral
-    filter is for.
+    filter is for. Such stocks usually detected zones that ``filter_zones``
+    then dropped (price between them, or every zone below the 5.0 floor).
+
+    Every zone-derived value comes from ``setup_row``: the trade plan's zone
+    when there is a plan, otherwise the highest-scoring zone.
     """
     rows: list[dict] = []
     for sym, res in results.items():
-        zones = [*(res.get("demand_zones") or []), *(res.get("supply_zones") or [])]
-        if not zones:
-            rows.append(_zoneless_row(sym, res))
-            continue
-        best = max(zones, key=lambda z: z.get("odd_score", 0))
-        confirmed = res.get("confirmation_zones") or []
-        # Confirmation strength is read off the confirmed zone's own score,
-        # which is the only graded signal that exists for it today.
-        if confirmed:
-            top_conf = max(c.get("odd_score", 0) for c in confirmed)
-            conf = "Strong" if top_conf >= 4.5 else "Moderate"
-        else:
-            conf = "None"
+        setup = setup_row(res)
         rows.append({
             "symbol": sym,
             "company": get_company_name(sym),
             "exchange": res.get("exchange", "NSE"),
             "price": float(res.get("current_price") or 0.0),
             "trend": (res.get("trend") or "—").upper(),
-            "bias": "Bullish" if best.get("category") == "demand" else "Bearish",
-            "zone": (best.get("category") or "").title(),
-            "freshness": "Fresh" if best.get("is_fresh") else "Tested",
-            "odd": best.get("odd_score", 0.0),
-            "strength": best.get("zone_strength", "Normal"),
-            "confirmation": conf,
-            "rr": res.get("risk_reward") or best.get("risk_reward"),
-            "tradeable": bool(best.get("is_tradeable")),
+            "bias": setup["bias"],
+            "zone": setup["side"],
+            "freshness": setup["freshness"],
+            "odd": setup["odd"],
+            "strength": setup["strength"],
+            "confirmation": setup["confirmation"],
+            "action": setup["action"],
+            "plan": plan_of(res),
+            "tradeable": setup["tradeable"],
         })
     rows.sort(key=lambda r: r["odd"], reverse=True)
     return rows
@@ -421,6 +398,10 @@ def _render_filter_bar() -> None:
     with cols[0]:
         st.selectbox("Status", _STATUS_OPTIONS, key="ar_status")
     with cols[1]:
+        # A value saved under the old option list would make the selectbox
+        # raise; start it again from "All strengths".
+        if st.session_state.get("ar_strength") not in _STRENGTH_OPTIONS:
+            st.session_state["ar_strength"] = _STRENGTH_OPTIONS[0]
         st.selectbox("Strength", _STRENGTH_OPTIONS, key="ar_strength")
     with cols[2]:
         st.selectbox("Sort by", _SORT_OPTIONS, key="ar_sort")
@@ -494,24 +475,29 @@ def _render_ranked_table(results: dict[str, dict]) -> None:
     window = rows[start:end]
 
     headers = ["#", "Stock", "Price", "Trend", "Zone", "Zone Status",
-               "ODD", "Strength", "Confirmation", "RR (Min)", "Action",
-               "View"]
+               "ODD", "Strength", "Confirmation", "Entry", "Stop Loss",
+               "Target 1", "RR (Min)", "Action", "View"]
+    # Fifteen columns scroll sideways on a laptop. The Stock column stays put,
+    # so a price on the right can always be read against its own symbol (and
+    # the symbol is itself a link to the chart).
+    def pin(column: int) -> str:
+        return "position:sticky;left:0;z-index:1;" if column == 1 else ""
+
     head = "<tr>" + "".join(
-        f"<th style='text-align:left;padding:10px 10px;font-size:0.68rem;"
+        f"<th style='{pin(n)}text-align:left;padding:10px 7px;font-size:0.68rem;"
         f"color:#7A8290;font-weight:800;white-space:nowrap;"
         f"text-transform:uppercase;letter-spacing:0.35px;"
         f"border-bottom:1px solid #E3E8F0;background:#F8FAFD;'>{h}</th>"
-        for h in headers) + "</tr>"
+        for n, h in enumerate(headers)) + "</tr>"
 
     dash = "<span style='color:#A8A8A0;'>&mdash;</span>"
     body = ""
     for i, r in enumerate(window, start + 1):
         conf_tone = {"Strong": "bullish", "Moderate": "warning"}.get(
             r["confirmation"], "muted")
-        # A Neutral row has no side to take. Without the explicit mapping it
-        # fell through the Bullish test and rendered as SELL, which would read
-        # as a short call on a stock the scan found nothing in.
-        act = {"Bullish": "BUY", "Bearish": "SELL"}.get(r["bias"], "WAIT")
+        # BUY / SELL only for a zone that agrees with the trend; everything
+        # else, including a stock with no zone at all, is WAIT.
+        act = r["action"]
         # View opens the chart in a NEW TAB via the shared deep link, so the
         # analysis context (source, timeframe, strategy, confirmation mode)
         # travels with it — a new tab is a separate Streamlit session.
@@ -537,20 +523,20 @@ def _render_ranked_table(results: dict[str, dict]) -> None:
             _odd_score_cell(float(r["odd"] or 0.0)) if r["odd"] else dash,
             bias_pill(str(r["strength"]), _strength_tone(str(r["strength"]))),
             bias_pill(r["confirmation"], conf_tone),
-            _rr_cell(r.get("rr")),
-            bias_pill(act if r["tradeable"] else "WAIT",
-                      ("bullish" if act == "BUY" else "bearish")
-                      if r["tradeable"] else "warning"),
+            *_plan_cells(r["plan"]),
+            bias_pill(act, {"BUY": "bullish", "SELL": "bearish"}.get(act, "warning")),
             view,
         ]
         body += f"<tr style='background:{row_bg};'>" + "".join(
-            f"<td style='padding:10px 10px;font-size:0.79rem;vertical-align:middle;"
-            f"border-bottom:1px solid #EDF0F5;'>{c}</td>" for c in cells
+            f"<td style='{pin(n)}background:{row_bg};padding:10px 7px;"
+            f"font-size:0.79rem;vertical-align:middle;"
+            f"border-bottom:1px solid #EDF0F5;'>{c}</td>"
+            for n, c in enumerate(cells)
         ) + "</tr>"
 
     st.markdown(
         f"<div style='overflow-x:auto;border:1px solid #EEF1F5;"
-        f"border-radius:10px;'><table style='width:100%;min-width:1050px;"
+        f"border-radius:10px;'><table style='width:100%;min-width:1200px;"
         f"border-collapse:collapse;background:#FFFFFF;'>{head}{body}</table></div>",
         unsafe_allow_html=True,
     )
@@ -586,14 +572,38 @@ def _odd_score_cell(score: float) -> str:
     )
 
 
-def _rr_cell(value: object) -> str:
-    try:
-        rr = float(value)
-    except (TypeError, ValueError):
-        rr = 0.0
-    if rr > 0:
-        return f"<b style='color:#26313F;'>{rr:.2f}:1</b>"
-    return "<span style='color:#A8A8A0;font-weight:700;'>&mdash;</span>"
+def _plan_cells(plan: dict) -> list[str]:
+    """Entry, Stop Loss, Target 1 and RR (Min) cells for one row.
+
+    RR (Min) is the ROOM to the nearest opposing zone in multiples of risk,
+    not the plan's fixed 1:2. Without a plan every cell is a dash that gives
+    the reason on hover.
+    """
+    if not plan["ok"]:
+        reason = html.escape(plan["reason"], quote=True)
+        dash = (f"<span title='{reason}' style='color:#A8A8A0;"
+                f"font-weight:700;'>&mdash;</span>")
+        return [dash] * 4
+
+    zone = html.escape(f"{plan['category'].title()} {plan['zone_type']}")
+    entry = (
+        f"<b style='color:#26313F;'>{plan['entry']:,.2f}</b>"
+        f"<div style='font-size:0.68rem;color:#7A8290;margin-top:2px;"
+        f"white-space:nowrap;'>{zone}</div>"
+    )
+    blocked = plan["target1_blocked"]
+    title = html.escape(room_text(plan), quote=True)
+    if blocked:
+        title += ". The opposing zone is before Target 1"
+    room = "Clear" if plan["room_r"] is None else f"{plan['room_r']:.2f}:1"
+    return [
+        entry,
+        f"<b style='color:#C23B33;'>{plan['stop_loss']:,.2f}</b>",
+        f"<b style='color:#16794A;'>{plan['target1']:,.2f}</b>",
+        f"<b title='{title}' style='white-space:nowrap;"
+        f"color:{'#B4791A' if blocked else '#26313F'};'>{room}"
+        f"{' &#9888;' if blocked else ''}</b>",
+    ]
 
 
 def _trend_tone(trend: str) -> str:

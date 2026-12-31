@@ -57,9 +57,9 @@ cannot tell you a zone edge moved to the wrong price.
 Listed in recommended implementation order within each phase. See `requirements.md` for full specs.
 
 ### Phase 2: Trade Computation
-1. **M7** — Volatility buffer (ATR-based, needed by M1)
-2. **M1** — Entry/SL/target at 2R
-3. **M29** — Entry Types 1/2/3 mechanical detection
+1. ~~**M7** — Volatility buffer~~ — DONE (2026-12-31)
+2. ~~**M1** — Entry/SL/target at 2R~~ — DONE (2026-12-31), see *Trade Plan* below
+3. **M29** — Entry Types 1/2/3 mechanical detection. The label is shown; the mechanics are still TODO
 
 ### Phase 3: Multi-Timeframe
 4. **M18/M23** — 3-TF architecture (major infrastructure)
@@ -196,7 +196,7 @@ Confirmed against the code. Ordered by likely impact.
 | 9 | **Settings "Last Used Selections" label is stale** | Preferences have been restored at launch since `1eaf15c`; the label (and the block's framing) still describes the old recorded-only behaviour. |
 | 10 | **`alerts_on` has no sidebar UI** | `ui/components/alerts_toggle.py` lost its caller; the flag is still read by `run_scan` and persisted by the Run button, but nothing in the sidebar renders a toggle to change it. |
 | 11 | **Pattern results export built eagerly** | `pattern_results._render_export_bar` builds both the Excel and the PDF bytes on every rerun (`st.download_button(data=...)` is eager), whether or not anyone exports. |
-| 12 | **jugaad `NSELive` broken by NSE's `.com` → `.in` move (found 2026-12-31; RESOLVED 2026-12-31, feature/simplify-app)** | NSE's homepage now 301s `www.nseindia.com` → `www.nseindia.in`, and jugaad-data's `NSELive` hardcodes a `Host: www.nseindia.com` header that requests keeps even after following the redirect — every `NSELive` API call got a non-JSON edge page. All three parts are now off NSELive. **Fixed — dashboard index tiles:** `market_indices.fetch_nse_index_quotes` reads `/api/allIndices` through the app's own host-resolving session (`data.nse_indices.create_nse_session`, 8s single-attempt budget). **Fixed — Options Trade Lab live chain:** `data/nse_options.py` fetches `/api/option-chain-contract-info` + per-expiry `/api/option-chain-v3` through the same session (payload shape verified unchanged after the host move); contract kept — 20s worker budget, per-expiry merge, never raises. **Retired — per-equity quotes (heatmap mover revalidation and the Jugaad source's `fetch_quote`): no working NSE per-equity quote endpoint as of 2026-12-31.** Verified on `www.nseindia.in`: `/api/quote-equity` edge-blocked (403), `/api/equity-stockIndices` removed (404 for every index), `/api/chart-databyindex` returns an empty payload, and the NextApi `GetQuoteApi` only serves derivatives functions. The heatmap repair therefore goes straight to Yahoo's fast quote (the dead NSE round trip and its circuit breaker removed) and `sources/jugaad.py::fetch_quote` fails fast with a clear log instead of paying a doomed session warm-up. jugaad's historical `stock_df` and the NSE bhavcopy are unaffected and still work (verified 2026-12-31). If NSE ships a working per-equity quote endpoint, reinstate NSE-first repair behind the same session. |
+| 12 | **jugaad `NSELive` broken by NSE's `.com` → `.in` move (found 2026-12-31; RESOLVED 2026-12-31, feature/simplify-app)** | NSE's homepage now 301s `www.nseindia.com` → `www.nseindia.in`, and jugaad-data's `NSELive` hardcodes a `Host: www.nseindia.com` header that requests keeps even after following the redirect — every `NSELive` API call got a non-JSON edge page. All three parts are now off NSELive. **Fixed — dashboard index tiles:** `market_indices.fetch_nse_index_quotes` reads `/api/allIndices` through the app's own host-resolving session (`data.nse_indices.create_nse_session`, 8s single-attempt budget). **Fixed — Options Trade Lab live chain:** `data/nse_options.py` fetches `/api/option-chain-contract-info` + per-expiry `/api/option-chain-v3` through the same session (payload shape verified unchanged after the host move); contract kept — 20s worker budget, per-expiry merge, never raises. **Retired — per-equity quotes (heatmap mover revalidation and the Jugaad source's `fetch_quote`): none found; getSymbolData not ruled out (as of 2026-12-31).** Checked on `www.nseindia.in`: `/api/quote-equity` edge-blocked (403), `/api/equity-stockIndices` removed (404 for every index), `/api/chart-databyindex` returns an empty payload. On the NextApi `GetQuoteApi`, the equity-sounding function names tried returned "Invalid function", except `getSymbolData`, which failed differently (404, "Unexpected end of JSON input") and may only need more parameters; it was not pursued, and nsepython's source was not read. The heatmap repair therefore goes straight to Yahoo's fast quote (the dead NSE round trip and its circuit breaker removed) and `sources/jugaad.py::fetch_quote` fails fast with a clear log instead of paying a doomed session warm-up. jugaad's historical `stock_df` and the NSE bhavcopy are unaffected and still work (verified 2026-12-31). If a working per-equity quote endpoint turns up (try `getSymbolData` first), reinstate NSE-first repair behind the same session. |
 | 13 | **FIXED (2026-12-31, feature/simplify-app) — alert monitor missed most trading days** | Alerts went out on only ~15 of ~80 trading days since September: the cron entry ran once at 03:45 on weekdays, so any day WSL was not up at that minute had no monitor at all. The cron line now runs every 5 minutes on weekdays (`*/5 * * * 1-5`, same command — user-managed) relying on the single-instance flock; the monitor exits silently when the lock is held and `_log` flushes every line. Supporting fixes: `save_alert_config` writes atomically (tmp + replace) and a failed `load_alert_config` read retries briefly then returns in-memory defaults WITHOUT rewriting the file (the old reset-to-defaults path disabled alerts and erased the bot token); `start_monitor` appends the app-started monitor's output to `logs/alert_monitor.log` (the cron file) instead of DEVNULL; holiday staleness warning per issue #3. |
 | 14 | **DONE (2026-12-31, feature/simplify-app) — alert history clean-up** | `alert_history` had grown to 1,537 entries (1,488 zone alert records back to July). Added `prune_zone_alert_history` (pure) + `clear_old_zone_alerts` in `config/alert_settings.py`: they positively recognise zone alert records (`SYMBOL_PROXIMAL_DATE` / `SYMBOL_PROXIMAL` with a float proximal segment; gap prefixes excluded as well) and never touch gap state or unknown keys; the dated key's embedded date is the same local-date basis the cooldown key uses, so today's cooldown memory always survives. Persistence decides doomed keys from one read, then re-reads and deletes by key, so a concurrent writer's additions are never lost; nothing to remove means no rewrite. Surfaced as the Alerts page "Clear past alerts" button (confirm step; deletes before-today records permanently; feed reflects the result in the same run — no `st.rerun()`, per Gotchas 29/30) and as an automatic monitor tidy-up (`ZONE_ALERT_RETENTION_DAYS = 10`, at start + once per day, one log line when anything was removed). Caveat, by design: with cooldown "once per zone" (undated keys, aged by their stored timestamp) deleting an old record lets that zone alert again — the confirm text says so when that cooldown is active. |
 
@@ -321,6 +321,70 @@ saved-analyses browser, Word/PDF export.
 | 3 | Live candidate generation | Apply the gate stack to a fresh scan (frozen, twice-validated parameters). |
 | 4 | Rolling re-validation | Re-run OOS quarterly as new data accrues; watch Run-over-run drift in Validation History. |
 | 5 | Real institutional data | NSE delivery %, F&O OI build-up, FII/DII before the Institutional Support Score gets any veto power (OBV/AD tested harmful; VWAP alignment +0.099R was the one good proxy). |
+
+---
+
+## Trade Plan on Every Zone (DONE — 2026-12-31, #13 M1 + #14 M7)
+
+`analysis/trade_plan.py` turns a Demand/Supply result into entry, stop loss,
+Target 1 (1:2), Target 2 (1:3) and the room to the opposing zone. Pure, tested
+(`tests/test_trade_plan.py`), and read by every surface: the chart lines (with a
+toggle), the Trade Plan panel, the scan table, the Excel and PDF exports and the
+Telegram zone alert. The zone engine is unchanged. The analysis result gained
+one key, `atr14`.
+
+Known differences, all by design:
+
+- **Scan and chart can disagree at the same candle size.** The scan loads 1y of
+  daily bars and the chart 5y, so the chart can see older zones. Measured on 50
+  large-cap stocks: 40 identical, 7 differed only in room, and 3 had a plan on
+  the chart but none in the scan. The plan states its history for this reason.
+- **One zone per row (follow-up, 2026-12-31).** The first version showed the
+  highest-scoring zone in the Zone / ODD / Action columns beside a plan for the
+  nearest tradeable zone: in a 224-stock F&O scan 88 of 181 plans were for a
+  different zone, 29 of them on the opposite side. Now `trade_plan.setup_row`
+  picks the zone for every surface: the plan's zone when there is a plan, the
+  highest score only when there is none. It feeds the scan table (columns,
+  sort, Status / Strength filters, summary cards), the sidebar screener's
+  score / strength / proximity test, the Excel and PDF exports, and the chart
+  page's header badge and Setup rail.
+- **Still on the old rule, by decision:** the dashboard's Top Opportunities,
+  top bullish / bearish lists, scan breadth and selected-stock card (highest
+  score), the heatmap's setup label (demand first), and the engine's own
+  `status` / `strength` / `summary` text (nearest zone by midpoint). The Zone
+  Confirmation screener mode also keeps its own zone list.
+- **An alert can say "No trade plan".** Alerts fire for the nearest zone on
+  either side, including zones against the trend.
+
+## Pagination Bar Kept Losing the Page Size (FIXED — 2026-12-31)
+
+Found while paging the 224-row F&O scan: choosing "Rows per page: 100" and
+then pressing a page arrow showed rows 21-40 at the default size of 20, with
+the page list in a half-state. The page buttons in `panels.pagination_bar`
+called `st.rerun()` before the rows-per-page selector was drawn, and Streamlit
+discards the state of a widget a run does not draw (Gotcha 29). The size was
+lost the same way on leaving the page and coming back.
+
+Fix, in `ui/components/panels.py` only, for all three callers (Analysis
+Results, Pattern Results, Reports): the buttons and the selector act through
+callbacks, nothing calls `st.rerun()`, and the size lives in a plain session
+key (`{key}_size`) that the selector only reports into. `tests/test_pagination.py`
+drives the real bar through Streamlit's test runner; four of its tests fail on
+the old code.
+
+## Options pending tasks
+
+| # | Item | Status |
+|---|------|--------|
+| 1 | Trade plan on every zone | **DONE** (2026-12-31), see above |
+| 2 | Position sizing from a fixed rupee risk | PENDING. The plan already gives risk per share. Roadmap #32 M31 |
+| 3 | Trade journal | PENDING. The page is routed but is a placeholder awaiting requirements |
+| 4 | IV rank or percentile per stock | PENDING. No IV history is stored, so daily collection has to start first |
+| 5 | Open-interest view: OI change, put-call ratio, highest-OI strikes | PENDING. The live chain fetch returns OI and volume per strike; nothing aggregates it or keeps the previous day |
+| 6 | Expiry-week and F&O-ban warnings | PENDING. The Options Trade Lab flags a near expiry for one idea; no F&O-ban data is fetched |
+| 7 | Liquidity check on the chosen strike | PARTIAL. The Options Trade Lab flags a bid/ask spread above 10%; there is no OI or volume threshold and nothing outside the Lab |
+| 8 | Scanner-to-option link suggesting strike and expiry | PENDING |
+| 9 | Multi-timeframe confirmation | PENDING. Roadmap Phase 3 (#17 to #20) |
 
 ---
 

@@ -50,6 +50,7 @@ from typing import Any
 import pandas as pd
 
 from analysis.base import BaseAnalysis, Status, Strength
+from analysis.trade_plan import latest_atr
 from analysis.zone_engine.enhancers import ema20_confluence
 from analysis.zone_engine.fibonacci import calculate_fib_levels, fib_confluence, find_recent_swing
 from analysis.zone_engine.filters import filter_confirmation_zones, filter_zones
@@ -138,6 +139,9 @@ class DemandSupplyAnalysis(BaseAnalysis):
             * ``nearest_demand`` / ``nearest_supply`` — nearest zone (as a
               dict) below/above the current price, or ``None``.
             * ``current_price`` — latest close.
+            * ``atr14`` — Wilder ATR of the SAME bars the zones were detected
+              on (today's unfinished candle excluded), or ``None``. Only
+              ``analysis.trade_plan`` reads it.
             * ``trend`` — overall market trend ("UP"/"DOWN"/"SIDEWAYS")
               from the documented 50 SMA clock method (see
               ``analysis.zone_engine.trend.detect_trend``).
@@ -287,6 +291,9 @@ class DemandSupplyAnalysis(BaseAnalysis):
             self._result = {
                 "symbol": symbol,
                 "current_price": current_price,
+                # Taken from zone_data, not data, so a trade plan's buffer
+                # comes from exactly the bars its zone came from.
+                "atr14": latest_atr(zone_data),
                 # New Zone-spec shape — already filtered down to the
                 # meaningful/tradeable subset (see filter_zones), enriched
                 # with Stage 2 trend/EMA20 context and (when switched on)

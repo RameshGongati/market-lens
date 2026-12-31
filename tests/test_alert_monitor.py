@@ -145,6 +145,42 @@ def test_settings_change_during_cycle_survives_and_history_is_saved(
 
 
 # ---------------------------------------------------------------------------
+# Trade plan in the zone alert (the plan itself: tests/test_trade_plan.py)
+# ---------------------------------------------------------------------------
+
+def test_zone_alert_is_sent_with_its_trade_plan(config_path, monkeypatch):
+    zone = {"category": "demand", "zone_type": "DBR", "proximal": 500.0,
+            "distal": 490.0, "odd_score": 7.0, "is_tradeable": True,
+            "entry_recommendation": "Entry Type 1 (aggressive)"}
+
+    class _FakeAnalyser:
+        def analyse(self, symbol, hist, use_fibonacci=False):
+            return {"current_price": 502.0, "trend": "UP", "atr14": 12.0,
+                    "demand_zones": [zone], "supply_zones": [],
+                    "nearest_demand": zone, "nearest_supply": None}
+
+    messages: list[str] = []
+    monkeypatch.setattr(alert_monitor, "DemandSupplyAnalysis", _FakeAnalyser)
+    monkeypatch.setattr(
+        alert_monitor, "fetch_for_trading_type",
+        lambda *a, **k: (pd.DataFrame({"Close": [1.0]}),
+                         {"used_interval": "1d", "used_period": "1y"}))
+    monkeypatch.setattr(
+        alert_monitor, "send_to_all_recipients",
+        lambda token, recipients, msg: messages.append(msg) or {"sent": ["me"]})
+
+    assert alert_monitor._run_cycle({
+        "telegram": {"bot_token": "token", "recipients": [{"chat_id": "1"}]},
+        "conditions": {"cooldown": "every_approach", "stocks_source": "custom",
+                       "custom_stocks": ["AAA"]},
+    }) == 1
+    # buffer 0.1 x 12 = 1.20, so entry 501.20 and stop loss 488.80
+    assert "Entry: ₹501.20" in messages[0]
+    assert "Stop loss: ₹488.80" in messages[0]
+    assert "Daily (1y of bars)" in messages[0]
+
+
+# ---------------------------------------------------------------------------
 # Alert history clean-up
 # ---------------------------------------------------------------------------
 
