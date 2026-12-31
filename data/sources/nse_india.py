@@ -18,9 +18,12 @@ _NSE_HEADERS = {
         "Chrome/120.0.0.0 Safari/537.36"
     ),
     "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://www.nseindia.com/",
+    "Referer": "https://www.nseindia.in/",
 }
-_NSE_BASE = "https://www.nseindia.com"
+# www.nseindia.com 301s here as of 2026-12-30 (see data/nse_indices.py,
+# which resolves the live host dynamically; this scaffolded source keeps a
+# plain constant).
+_NSE_BASE = "https://www.nseindia.in"
 _QUOTE_API = f"{_NSE_BASE}/api/quote-equity?symbol={{symbol}}"
 _HIST_API = (
     f"{_NSE_BASE}/api/historical/cm/equity"

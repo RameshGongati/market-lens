@@ -396,6 +396,39 @@ def _nav_group_label(label: str) -> None:
     )
 
 
+def _render_nse_refresh_result() -> None:
+    """Render the LAST NSE refresh outcome, surviving the rerun that applies it.
+
+    The refresh handler stores its result in session state and reruns (the
+    rerun is what makes the new counts visible everywhere), so the messages
+    must be drawn on the run AFTER the click. They stay until the next
+    refresh click overwrites them.
+    """
+    result = st.session_state.get("nse_refresh_result")
+    if not result:
+        return
+    for name in result.get("updated", []):
+        changes = result.get("changes", {}).get(name, {})
+        parts = []
+        if changes.get("added"):
+            parts.append(f"Added: {', '.join(changes['added'])}")
+        if changes.get("removed"):
+            parts.append(f"Removed: {', '.join(changes['removed'])}")
+        count = result.get("total_symbols", {}).get(name, "?")
+        st.success(f"**{name}** ({count} stocks) — {'; '.join(parts) or 'updated'}")
+    if result.get("unchanged"):
+        st.info(f"Already up to date: {', '.join(result['unchanged'])}")
+    for fail_msg in result.get("failed", []):
+        st.error(f"Failed — {fail_msg}")
+    if result.get("fno_source") == "fallback":
+        st.warning(
+            "F&O list came from the OI-spurts FALLBACK feed (official list "
+            "unavailable) — stocks that joined F&O today may be missing."
+        )
+    if result.get("refreshed_at"):
+        st.caption(f"Last refresh: {result['refreshed_at']}")
+
+
 def _watchlist_setup_summary() -> str:
     """Short face text for the watchlist setup card."""
     source = st.session_state.get("watchlist_source", "Index Watchlists")
@@ -928,29 +961,16 @@ def render_sidebar() -> None:
                         ):
                             with st.spinner("Fetching latest lists from NSE..."):
                                 result = refresh_all_watchlists()
-
-                            # Show per-list change details: added/removed stocks
-                            for name in result["updated"]:
-                                changes = result["changes"][name]
-                                parts = []
-                                if changes["added"]:
-                                    parts.append(f"Added: {', '.join(changes['added'])}")
-                                if changes["removed"]:
-                                    parts.append(f"Removed: {', '.join(changes['removed'])}")
-                                st.success(f"**{name}** ({result['total_symbols'][name]} stocks) — {'; '.join(parts)}")
-
-                            # Lists fetched successfully but no changes detected
-                            if result["unchanged"]:
-                                st.info(
-                                    f"Already up to date: {', '.join(result['unchanged'])}"
-                                )
-
-                            # Lists that failed with reason
-                            for fail_msg in result["failed"]:
-                                st.error(f"Failed — {fail_msg}")
-
-                            if result["updated"]:
-                                st.rerun()
+                            result["refreshed_at"] = get_current_ist_time().strftime(
+                                "%d %b %Y · %H:%M IST"
+                            )
+                            # The result must be rendered AFTER the rerun, or
+                            # the rerun discards it and only "up to date" ever
+                            # shows. It lives in session state until the next
+                            # refresh click overwrites it.
+                            st.session_state["nse_refresh_result"] = result
+                            st.rerun()
+                        _render_nse_refresh_result()
                     else:
                         with list_col:
                             st.caption("No index watchlists available.")
