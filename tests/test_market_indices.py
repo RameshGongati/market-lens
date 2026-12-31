@@ -73,7 +73,7 @@ def _patch_nse_session(monkeypatch, **kwargs):
 
     session = _FakeNseSession(**kwargs)
     monkeypatch.setattr(
-        nse_indices, "_create_nse_session",
+        nse_indices, "create_nse_session",
         lambda timeout=30, attempts=3: (session, "https://www.nseindia.in"))
 
 

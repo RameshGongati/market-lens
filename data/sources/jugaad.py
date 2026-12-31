@@ -72,51 +72,34 @@ class JugaadDataSource(DataSource):
         return True
 
     def fetch_quote(self, symbol: str) -> dict:
-        """Fetch a live quote from NSE via jugaad-data.
+        """Live per-equity quotes are unavailable — fail fast, no network.
 
-        Falls back gracefully when the market is closed or the
-        API returns an empty response.
+        As of 2026-12-31 there is no working NSE per-equity quote endpoint
+        on www.nseindia.in: /api/quote-equity (what jugaad's NSELive
+        stock_quote calls) is edge-blocked with a 403, and the alternatives
+        (/api/equity-stockIndices, /api/chart-databyindex) are gone or empty.
+        NSELive itself is also broken by its hardcoded Host header
+        (REFINEMENT_PLAN issue #12). Attempting the call would spend a
+        session warm-up plus a request only to fail, so this returns the
+        standard failure shape immediately. Historical data (fetch_history)
+        is unaffected.
         """
-        # Strip .NS suffix if present (jugaad-data uses plain NSE symbols)
         clean_symbol = symbol.replace(".NS", "").upper()
-        try:
-            from jugaad_data.nse import NSELive
-            n = NSELive()
-            q = n.stock_quote(clean_symbol)
-            price_info = q.get("priceInfo", {})
-            current_price = float(price_info.get("lastPrice", 0))
-            prev_close = float(price_info.get("previousClose", current_price))
-            change = current_price - prev_close
-            change_pct = (change / prev_close * 100) if prev_close else 0.0
-            intraday = price_info.get("intraDayHighLow", {})
-            volume = (
-                q.get("marketDeptOrderBook", {})
-                .get("tradeInfo", {})
-                .get("totalTradedVolume", 0)
-            )
-            return {
-                "symbol": clean_symbol,
-                "current_price": current_price,
-                "open": float(price_info.get("open", 0)),
-                "high": float(intraday.get("max", 0)),
-                "low": float(intraday.get("min", 0)),
-                "volume": int(volume),
-                "change": round(change, 2),
-                "change_pct": round(change_pct, 2),
-            }
-        except Exception as exc:
-            logger.warning("Jugaad live quote failed for %s: %s", clean_symbol, exc)
-            return {
-                "symbol": clean_symbol,
-                "current_price": 0.0,
-                "open": 0.0,
-                "high": 0.0,
-                "low": 0.0,
-                "volume": 0,
-                "change": 0.0,
-                "change_pct": 0.0,
-                "error": f"Quote unavailable: {exc}",
-            }
+        reason = ("no working NSE per-equity quote endpoint "
+                  "(quote-equity is edge-blocked, verified 2026-12-31)")
+        logger.warning("Jugaad live quote unavailable for %s: %s",
+                       clean_symbol, reason)
+        return {
+            "symbol": clean_symbol,
+            "current_price": 0.0,
+            "open": 0.0,
+            "high": 0.0,
+            "low": 0.0,
+            "volume": 0,
+            "change": 0.0,
+            "change_pct": 0.0,
+            "error": f"Quote unavailable: {reason}",
+        }
 
     def fetch_history(
         self,

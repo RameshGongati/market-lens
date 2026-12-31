@@ -79,7 +79,10 @@ def test_mover_yahoo_daily_symbols_selects_top_gainers_and_losers() -> None:
     assert mh._mover_yahoo_daily_symbols(quotes, limit_per_side=1) == {"AAA", "CCC"}
 
 
-def test_repair_yahoo_quotes_prefers_nse_live_quote(monkeypatch) -> None:
+def test_repair_yahoo_quotes_uses_yahoo_fast_quote(monkeypatch) -> None:
+    """The repair path is Yahoo's fast quote: NSE has no working per-equity
+    quote endpoint (verified 2026-12-31), so no NSE round trip is attempted.
+    """
     quotes = {
         "PAYTM": {
             "symbol": "PAYTM",
@@ -92,18 +95,14 @@ def test_repair_yahoo_quotes_prefers_nse_live_quote(monkeypatch) -> None:
         }
     }
 
-    monkeypatch.setattr(mh, "_create_nse_quote_session", lambda: object())
-    monkeypatch.setattr(
-        mh,
-        "_fetch_nse_equity_quote",
-        lambda symbol, session: mh._quote_from_price_prev(
-            symbol,
-            940.0,
-            1000.0,
-            volume=200,
-            source="nse",
-        ),
-    )
+    asked: list[tuple[str, str]] = []
+
+    def fake_fast_quote(yf, symbol, ticker):
+        asked.append((symbol, ticker))
+        return mh._quote_from_price_prev(
+            symbol, 940.0, 1000.0, volume=200, source="yahoo_fast")
+
+    monkeypatch.setattr(mh, "_fetch_yahoo_fast_quote", fake_fast_quote)
 
     mh._repair_yahoo_quotes(
         quotes,
@@ -112,9 +111,10 @@ def test_repair_yahoo_quotes_prefers_nse_live_quote(monkeypatch) -> None:
         yf=object(),
     )
 
+    assert asked == [("PAYTM", "PAYTM.NS")]
     assert quotes["PAYTM"]["price"] == 940.0
     assert quotes["PAYTM"]["change_pct"] == -6.0
-    assert quotes["PAYTM"]["source"] == "nse"
+    assert quotes["PAYTM"]["source"] == "yahoo_fast"
 
 
 def test_intraday_batch_completes_missing_closes_in_one_call() -> None:

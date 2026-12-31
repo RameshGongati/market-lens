@@ -170,7 +170,7 @@ def test_session_follows_homepage_redirect_to_new_host(monkeypatch):
             return _RedirectedResponse()
 
     monkeypatch.setattr(nse_indices.requests, "Session", _RedirectingSession)
-    session, base_url = nse_indices._create_nse_session()
+    session, base_url = nse_indices.create_nse_session()
     assert base_url == "https://www.nseindia.in"
     assert session.headers["Referer"] == "https://www.nseindia.in/"
 
@@ -193,7 +193,7 @@ def refresh_harness(tmp_path, monkeypatch):
     wl_path.write_text(json.dumps(_SAVED, indent=2) + "\n", encoding="utf-8")
     monkeypatch.setattr(nse_indices, "_PREDEFINED_WL_PATH", wl_path)
     monkeypatch.setattr(nse_indices, "_INDEX_CSV_URLS", {})
-    monkeypatch.setattr(nse_indices, "_create_nse_session",
+    monkeypatch.setattr(nse_indices, "create_nse_session",
                         lambda: (object(), _BASE))
     monkeypatch.setattr(nse_indices.time, "sleep", lambda _s: None)
 

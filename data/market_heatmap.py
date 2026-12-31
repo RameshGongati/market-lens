@@ -398,75 +398,28 @@ def _fetch_yahoo_intraday_quotes_batch(
     return out
 
 
-def _create_nse_quote_session():
-    """A warmed jugaad NSELive client for NSE equity quotes, or None.
-
-    A plain requests session gets a 403 from NSE's edge on /api/quote-equity
-    (verified); jugaad's NSELive carries the header/cookie dance NSE accepts
-    and is already this codebase's working NSE channel (options chain, index
-    quotes). Returning None (offline, blocked, library missing) simply means
-    the repair falls back to Yahoo's fast quote.
-    """
-    try:
-        from jugaad_data.nse import NSELive
-
-        return NSELive()
-    except Exception as exc:  # noqa: BLE001 — repair is best-effort
-        logger.debug("NSE quote session unavailable: %s", exc)
-        return None
-
-
-def _fetch_nse_equity_quote(symbol: str, session) -> dict[str, Any] | None:
-    """NSE's own live quote for one equity, normalized, or None."""
-    try:
-        data = session.stock_quote(symbol)
-        price_info = data.get("priceInfo") or {}
-        price = float(price_info.get("lastPrice") or 0)
-        prev_close = float(price_info.get("previousClose") or 0)
-        traded = (data.get("securityWiseDP") or {}).get("quantityTraded") or 0
-        return _quote_from_price_prev(
-            symbol,
-            price,
-            prev_close,
-            volume=int(float(traded)),
-            source="nse",
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("NSE quote unavailable for %s: %s", symbol, exc)
-        return None
-
-
 def _repair_yahoo_quotes(
     quotes: QuoteMap,
     ticker_by_symbol: dict[str, str],
     repair_reasons: dict[str, str],
     yf: Any,
 ) -> None:
-    """Re-check flagged quotes against live sources, updating in place.
+    """Re-check flagged quotes against Yahoo's fast quote, updating in place.
 
-    NSE's own quote is preferred — it is the exchange the batch is trying to
-    describe, the same authority choice market_indices.py makes for index
-    levels. Yahoo's fast quote is the fallback. A symbol whose repair returns
-    nothing keeps its original quote: a possibly-stale number the log calls
-    out beats a fabricated one.
+    NSE itself cannot carry this repair: as of 2026-12-31 there is no working
+    NSE per-equity quote endpoint on www.nseindia.in — /api/quote-equity is
+    edge-blocked (403), /api/equity-stockIndices is gone (404 for every
+    index), and /api/chart-databyindex returns an empty payload — while the
+    index and option-chain endpoints work. The earlier NSE-first attempt was
+    retired so a dead round trip per symbol stops taxing every refresh.
+    A symbol whose repair returns nothing keeps its original quote: a
+    possibly-stale number the log calls out beats a fabricated one.
     """
     if not repair_reasons:
         return
-    session = _create_nse_quote_session()
-    # NSE's per-equity quote endpoint is edge-blocked in some environments
-    # (verified: /api/quote-equity 403s even through jugaad's session while
-    # the index/chain endpoints work). Two consecutive failures mean the
-    # session is blocked, not that two symbols are odd — stop paying a
-    # round trip per symbol and let Yahoo's fast quote carry the repair.
-    nse_failures = 0
     for plain, reason in repair_reasons.items():
-        quote = None
-        if session is not None and nse_failures < 2:
-            quote = _fetch_nse_equity_quote(plain, session)
-            nse_failures = 0 if quote is not None else nse_failures + 1
-        if quote is None:
-            ticker = ticker_by_symbol.get(plain) or _format_yahoo_symbol(plain)
-            quote = _fetch_yahoo_fast_quote(yf, plain, ticker)
+        ticker = ticker_by_symbol.get(plain) or _format_yahoo_symbol(plain)
+        quote = _fetch_yahoo_fast_quote(yf, plain, ticker)
         if quote is None:
             logger.warning("Quote repair (%s) found no live source for %s",
                            reason, plain)

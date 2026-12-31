@@ -170,9 +170,9 @@ def fetch_nse_index_quotes() -> dict[str, dict]:
     (REFINEMENT_PLAN issue #12). Returns ``{}`` on any failure, never raises.
     """
     try:
-        from data.nse_indices import _create_nse_session
+        from data.nse_indices import create_nse_session
 
-        session, base_url = _create_nse_session(
+        session, base_url = create_nse_session(
             timeout=_NSE_QUOTE_TIMEOUT, attempts=1)
         resp = session.get(base_url + "/api/allIndices",
                            timeout=_NSE_QUOTE_TIMEOUT)

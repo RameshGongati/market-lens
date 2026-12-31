@@ -12,7 +12,7 @@ A separate **Chart Pattern Scanner** sits alongside the GTF engine — triangles
 - **Storage:** SQLite (`~/.market-lens/market_lens.db`, 7 tables) for watchlists, analysis results, alerts, notes, the last-scan snapshot and the pattern-scan cache; JSON (`~/.market-lens/user_preferences.json`) for preferences
 - **Alerts:** Telegram Bot API, config in `config/alert_config.json` (gitignored — holds the bot token)
 - **Export:** openpyxl (Excel), reportlab (PDF)
-- **Tests:** pytest (631 tests across 32 files)
+- **Tests:** pytest (638 tests across 33 files)
 - **Dependency note:** `jugaad-data` is installed in the venv but MISSING from `requirements.txt` — a fresh `pip install -r requirements.txt` breaks the Jugaad source. Research-only deps (matplotlib, mplfinance, python-docx) live in `requirements-research.txt` and are NOT needed to run the app
 
 ## Repo Structure
@@ -108,15 +108,19 @@ data/
                                 #   (<80% of saved count = failed) stops a truncated response
                                 #   wiping the universe. The NSE host is resolved from the
                                 #   homepage's final URL (.com 301s to .in)
-  nse_options.py                # Live NSE option chain (jugaad NSELive) — EXPLICIT fetch only,
-                                #   20s thread timeout, IV==0 treated as missing, never raises.
-                                #   NSE's v3 endpoint serves ONE expiry per request (defaulting to
-                                #   the nearest), so the wrapper fetches each listed expiry and
-                                #   merges — a single call LOOKS complete but far months are empty
+  nse_options.py                # Live NSE option chain via the app's own host-resolving session
+                                #   (data.nse_indices, NOT jugaad's broken NSELive) — EXPLICIT
+                                #   fetch only, 20s thread budget / 8s per request, IV==0 treated
+                                #   as missing, never raises. /api/option-chain-contract-info
+                                #   lists expiries; /api/option-chain-v3 serves ONE expiry per
+                                #   request, so the wrapper fetches each listed expiry and merges
+                                #   — a single call LOOKS complete but far months are empty
   earnings_calendar.py          # Results calendar, disk-cached daily (~/.market-lens/earnings)
   sources/base.py               # DataSource ABC + drop_incomplete_bars() + fill_missing_sessions()
   sources/yahoo_finance.py      # Working source; unadjusted prices (auto_adjust=False)
-  sources/jugaad.py             # Working source; NSE direct, UTC->IST dates, 30s timeout
+  sources/jugaad.py             # Working source for HISTORY (NSE direct, UTC->IST dates, 30s
+                                #   timeout); its live fetch_quote fails fast — no working NSE
+                                #   per-equity quote endpoint as of 2026-12-31
   stock_list.json               # 2,374 NSE stocks
   predefined_watchlists.json    # NIFTY50, BANKNIFTY, F&O index watchlists
 ui/
@@ -197,7 +201,7 @@ utils/
   logger.py                     # File + console logging
 watchlist/manager.py            # Business-rule layer over DB (limits, uniqueness)
 watchlist/models.py             # Watchlist & Stock dataclasses
-tests/                          # 32 test files, 631 tests
+tests/                          # 33 test files, 638 tests
 ```
 
 ## Running Locally
@@ -278,7 +282,7 @@ A market/sector heatmap dashboard: 20 index/sector groups (`data/market_heatmap.
 
 - **Tiles are real URL navigations** (`<a target='_self'>` to `?heatmap_group=<id>&heatmap_view=Group Stocks`), which can start a FRESH Streamlit session. Three restore mechanisms make that survivable: `init_session_state()` seeds 11 keys from saved preferences; an empty `analysis_results` is restored from the single-row `latest_analysis_snapshot` SQLite table (written by the results page after each scan); and the heatmap query-param handler uses an idempotency tuple `_hm_qp_last = (group, view)` — not a one-shot flag — so tile-to-tile navigation re-fires but a plain rerun does not clobber in-page selections.
 - **Quotes and scan overlays are cached separately.** Group tiles use `@st.cache_data(ttl=900)`, stock tiles `ttl=90` (plus a cache-version salt so a deploy busts already-cached quotes); the scan-setup counts are layered on AFTER the cache (`_overlay_setup_counts`), so a fresh scan updates setups without invalidating quotes.
-- **Quotes are repaired, not trusted.** Yahoo's current-session daily row can carry `Close=NaN` for the whole market in the evening (Gotcha 16); such quotes are completed from Yahoo intraday against the last valid close, or marked unavailable — never computed from two old sessions (that is how a stock that fell showed as a top gainer). Displayed top movers are additionally revalidated through `_repair_yahoo_quotes`, which prefers NSE's live quote and falls back to Yahoo's fast quote behind a two-failure circuit breaker (NSE's per-equity endpoints are edge-blocked in some environments while its index/chain endpoints work). On a whole-market NaN-close evening the missing closes are completed in ONE batched intraday download (5m, with a 15m retry for whatever the first batch missed) and logged as a single summary line — the per-symbol loop cost ~14s per refresh on such evenings.
+- **Quotes are repaired, not trusted.** Yahoo's current-session daily row can carry `Close=NaN` for the whole market in the evening (Gotcha 16); such quotes are completed from Yahoo intraday against the last valid close, or marked unavailable — never computed from two old sessions (that is how a stock that fell showed as a top gainer). Displayed top movers are additionally revalidated through `_repair_yahoo_quotes` via Yahoo's fast quote — NSE cannot carry this: there is NO working NSE per-equity quote endpoint as of 2026-12-31 (/api/quote-equity edge-blocked 403, /api/equity-stockIndices gone, /api/chart-databyindex empty, while index/chain endpoints work), so the old NSE-first attempt and its circuit breaker were retired. On a whole-market NaN-close evening the missing closes are completed in ONE batched intraday download (5m, with a 15m retry for whatever the first batch missed) and logged as a single summary line — the per-symbol loop cost ~14s per refresh on such evenings.
 - **Sector tiles can be a basket average, not the index.** When Yahoo's index ticker is missing/not-ok, the tile falls back to an unweighted mean of up to 60 constituents' `change_pct` (`source="basket"` is the only signal). NIFTY200/NIFTY500 tiles are backed by the F&O watchlist by design (`note="F&O coverage"`). Note the division of labour with `market_indices.py`: sector indices live ONLY in `market_heatmap.py` (which papers over Yahoo gaps with the basket), while `market_indices.py` covers only option-enabled index underlyings and papers over Yahoo gaps with a live NSE quote instead — same problem, two different fallbacks.
 
 ## Dropped Rules

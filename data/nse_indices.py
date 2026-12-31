@@ -75,7 +75,7 @@ def _base_from_url(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
-def _create_nse_session(
+def create_nse_session(
     timeout: int = _TIMEOUT, attempts: int = 3,
 ) -> tuple[requests.Session, str]:
     """Authenticated NSE session plus the API base URL it resolved.
@@ -295,7 +295,7 @@ def refresh_all_watchlists() -> dict[str, Any]:
 
     # Fetch F&O stocks (needs session cookie from NSE homepage)
     try:
-        session, base_url = _create_nse_session()
+        session, base_url = create_nse_session()
         time.sleep(0.5)
         fno_symbols, fno_source = _fetch_fno_stocks(session, base_url)
         results["fno_source"] = fno_source

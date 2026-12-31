@@ -1,4 +1,4 @@
-"""Live NSE option chain via jugaad-data's NSELive — explicit-fetch only.
+"""Live NSE option chain via the app's own NSE session — explicit-fetch only.
 
 Never called as a render side effect (the same principle as the earnings
 calendar, Gotcha 27): the Options Trade Lab fetches this behind a button.
@@ -6,17 +6,23 @@ The call runs on a worker thread with a hard timeout because NSE endpoints
 can stall, and failures degrade to {'ok': False} — callers show a warning
 and fall back to proxy analysis.
 
-Schema notes (verified against the live endpoint, 2026-08):
-- NSE's option-chain-v3 endpoint serves ONE expiry per request. With no
-  expiry argument jugaad defaults to the NEAREST expiry, while
-  records.expiryDates still lists all of them — so a single call looks
-  complete but only carries the front month's strikes. fetch_option_chain
-  therefore requests each listed expiry (up to _MAX_EXPIRIES) on one warmed
-  session and merges the rows; a per-expiry failure drops that expiry's
-  strikes, never the whole chain.
-- expiry dates appear as '25-Aug-2026' at records level and '25-08-2026'
-  inside strike records — both parsed. The records-level string is what the
-  endpoint's expiry parameter expects, so it is passed through verbatim.
+Fetched through data.nse_indices.create_nse_session, not jugaad's NSELive:
+NSELive hardcodes a Host: www.nseindia.com header that survives the 301 to
+www.nseindia.in, so its calls return a non-JSON edge page (REFINEMENT_PLAN
+issue #12). /api/option-chain-contract-info lists the expiries;
+/api/option-chain-v3 serves the strikes.
+
+Schema notes (verified against the live endpoints, 2026-08 and 2026-12-31 —
+the payload shape survived the host move unchanged):
+- option-chain-v3 serves ONE expiry per request, while records.expiryDates
+  still lists all of them — so a single call looks complete but only carries
+  that expiry's strikes. fetch_option_chain therefore requests each listed
+  expiry (up to _MAX_EXPIRIES) on one warmed session and merges the rows;
+  a per-expiry failure drops that expiry's strikes, never the whole chain.
+- expiry dates appear as '25-Aug-2026' at contract-info/records level and
+  '25-08-2026' inside strike records — both parsed. The records-level string
+  is what the endpoint's expiry parameter expects, so it is passed through
+  verbatim.
 - bid/ask are buyPrice1/sellPrice1.
 - impliedVolatility is 0 on illiquid strikes -> treated as MISSING.
 - lot size is NOT present in chain records (stays user-entered in the lab).
@@ -33,6 +39,9 @@ logger = get_logger(__name__)
 # One session warm-up plus up to _MAX_EXPIRIES sequential chain calls share
 # this budget, so it is larger than a single-request timeout would be.
 _TIMEOUT_SEC = 20
+# Per-request budget inside the worker: warm-up + contract-info + up to
+# _MAX_EXPIRIES chain calls must all fit inside _TIMEOUT_SEC.
+_REQUEST_TIMEOUT_SEC = 8
 _MAX_EXPIRIES = 3  # NSE lists near/mid/far monthlies for stock options
 
 
@@ -100,22 +109,39 @@ def fetch_option_chain(symbol: str, timeout: int = _TIMEOUT_SEC) -> dict:
     clean = symbol.upper().replace(".NS", "").strip()
 
     def _call() -> tuple[list[dict], list[str]]:
-        from jugaad_data.nse import NSELive
-        live = NSELive()
-        base = live.equities_option_chain(clean)
-        payloads = [base]
+        from data.nse_indices import create_nse_session
+
+        session, base_url = create_nse_session(
+            timeout=_REQUEST_TIMEOUT_SEC, attempts=1)
+
+        info = session.get(
+            base_url + "/api/option-chain-contract-info",
+            params={"symbol": clean}, timeout=_REQUEST_TIMEOUT_SEC)
+        info.raise_for_status()
+        listed = [str(x) for x in info.json().get("expiryDates", [])]
+
+        payloads: list[dict] = []
         errors: list[str] = []
-        already = {key[0] for key in _payload_strikes(base)}
-        for raw_expiry in base.get("records", {}).get("expiryDates", [])[:_MAX_EXPIRIES]:
+        already: set[str] = set()
+        for raw_expiry in listed[:_MAX_EXPIRIES]:
             parsed = _parse_expiry(raw_expiry)
             if parsed is None or parsed.isoformat() in already:
                 continue
             try:
-                payloads.append(live.equities_option_chain(clean, expiry=raw_expiry))
+                resp = session.get(
+                    base_url + "/api/option-chain-v3",
+                    params={"type": "Equity", "symbol": clean,
+                            "expiry": raw_expiry},
+                    timeout=_REQUEST_TIMEOUT_SEC)
+                resp.raise_for_status()
+                payload = resp.json()
             except Exception as exc:  # noqa: BLE001 — one bad expiry must not sink the rest
                 errors.append(f"{raw_expiry}: {exc}")
                 logger.warning("chain fetch failed for %s expiry %s: %s",
                                clean, raw_expiry, exc)
+                continue
+            payloads.append(payload)
+            already.update(key[0] for key in _payload_strikes(payload))
         return payloads, errors
 
     try:
