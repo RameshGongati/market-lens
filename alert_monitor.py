@@ -22,7 +22,9 @@ from alerts.zone_alert_checker import AlertMatch
 from config.alert_settings import load_alert_config, save_alert_config
 from data.manager import DataSourceManager, fetch_for_trading_type
 from utils.helpers import get_nse_batch_stocks, load_predefined_watchlists
-from utils.market_hours import get_current_ist_time, is_market_open, is_trading_day
+from utils.market_hours import (
+    get_current_ist_time, has_holidays_for_year, is_market_open, is_trading_day,
+)
 from watchlist.manager import get_all_watchlists, get_stocks
 
 _CHECK_INTERVAL_SEC = 300  # 5 minutes
@@ -37,10 +39,14 @@ def _handle_shutdown(signum, frame):
 
 
 def _log(msg: str) -> None:
-    """Print a timestamped log line."""
+    """Print a timestamped log line, flushed immediately.
+
+    stdout is block-buffered when redirected to a file (cron, start_monitor),
+    so without the flush the log stays hours behind the process.
+    """
     now = get_current_ist_time()
     ts = now.strftime("%H:%M IST")
-    print(f"[{ts}] {msg}")
+    print(f"[{ts}] {msg}", flush=True)
 
 
 def _resolve_stock_list(config: dict) -> list[str]:
@@ -212,10 +218,12 @@ def _run_cycle(config: dict) -> int:
         except Exception as exc:
             _log(f"  Error checking {symbol}: {exc}")
 
-    # Persist updated alert history
-    config["alert_history"] = history
-    save_alert_config(config)
-
+    # No end-of-cycle save. Every sent alert was already flushed through
+    # _flush_history (re-read + merge), and writing back the whole snapshot
+    # loaded at cycle start would undo any settings change the app saved
+    # while this cycle — possibly minutes long — was running. The monitor
+    # persists only what it owns: alert history, scan guards and the gap
+    # registry, always by merge.
     return alerts_sent
 
 
@@ -360,10 +368,17 @@ def main() -> None:
 
     lock = _acquire_single_instance_lock()
     if lock is None:
-        _log("Another alert monitor is already running — exiting.")
+        # Silent: cron tries to start a monitor every 5 minutes on weekdays
+        # and relies on this lock, so a held lock is the normal case — one
+        # log line per attempt would be ~190 lines of noise a day.
         return
 
     _log("Market Lens Alert Monitor started")
+    current_year = get_current_ist_time().year
+    if not has_holidays_for_year(current_year):
+        _log(f"WARNING: no NSE holidays listed for {current_year} in "
+             "utils/market_hours.py — every holiday will count as a trading "
+             "day and stale alerts will go out. Update _NSE_HOLIDAYS.")
     config = load_alert_config()
 
     if not config.get("enabled"):

@@ -12,7 +12,7 @@ A separate **Chart Pattern Scanner** sits alongside the GTF engine — triangles
 - **Storage:** SQLite (`~/.market-lens/market_lens.db`, 7 tables) for watchlists, analysis results, alerts, notes, the last-scan snapshot and the pattern-scan cache; JSON (`~/.market-lens/user_preferences.json`) for preferences
 - **Alerts:** Telegram Bot API, config in `config/alert_config.json` (gitignored — holds the bot token)
 - **Export:** openpyxl (Excel), reportlab (PDF)
-- **Tests:** pytest (638 tests across 33 files)
+- **Tests:** pytest (646 tests across 34 files)
 - **Dependency note:** `jugaad-data` is installed in the venv but MISSING from `requirements.txt` — a fresh `pip install -r requirements.txt` breaks the Jugaad source. Research-only deps (matplotlib, mplfinance, python-docx) live in `requirements-research.txt` and are NOT needed to run the app
 
 ## Repo Structure
@@ -56,7 +56,8 @@ alerts/
   manager.py                    # check_and_trigger_alerts: writes signal rows to the alerts table
                                 #   (needs a real stock_id, so index/F&O scans never persist)
   inapp.py                      # DEAD CODE — no importers; UI calls storage.database directly
-  monitor_control.py            # flock-based status + start/stop for alert_monitor
+  monitor_control.py            # flock-based status + start/stop for alert_monitor; app
+                                #   starts append to logs/alert_monitor.log (same file as cron)
   gap_alerts.py                 # Gap-Up Continuation Telegram alerts: EOD confirmed-signal
                                 #   pass (16:00 IST, session-keyed with 2-session catch-up),
                                 #   intraday stop-loss/target touches over gap_registry, and
@@ -65,11 +66,19 @@ alerts/
 alert_monitor.py                # Standalone background monitor (runs outside Streamlit).
                                 #   Hardcodes Yahoo + Short-term (1y/1d); duplicates the
                                 #   zone-proximity math of zone_alert_checker inline.
-                                #   Also hosts the gap-signal passes (alerts/gap_alerts.py)
+                                #   Also hosts the gap-signal passes (alerts/gap_alerts.py).
+                                #   Started by cron every 5 min on weekdays (Gotcha 32):
+                                #   exits SILENTLY when the lock is held; persists only what
+                                #   it owns (history/guards/registry) by re-read + merge —
+                                #   never writes back its cycle-start config snapshot; warns
+                                #   at start when _NSE_HOLIDAYS lacks the current year
 config/
   trading_config.py             # Two-axis model: trading types, strategies, enhancers, timeframes
   preferences.py                # JSON persistence with legacy migration; restored at launch (Gotcha 14)
-  alert_settings.py             # Load/save for the Telegram alert config
+  alert_settings.py             # Load/save for the Telegram alert config. Saves are ATOMIC
+                                #   (tmp + replace); a failed read retries briefly then returns
+                                #   in-memory defaults WITHOUT touching the file (the old reset-
+                                #   to-defaults path erased the bot token and disabled alerts)
   credentials.py                # Fernet-encrypted broker credentials (~/.market-lens/credentials.json;
                                 #   key sits beside the ciphertext — obfuscation, not protection)
   settings.py                   # App constants, data sources, limits
@@ -196,12 +205,14 @@ storage/database.py             # SQLite CRUD (7 tables, incl. pattern_scans and
 utils/
   helpers.py                    # Currency formatting, stock list loading, company names
   export.py                     # Excel + PDF export
-  market_hours.py               # NSE market hours, holidays, countdown
+  market_hours.py               # NSE market hours, holidays (2024-2027, fetched from NSE's
+                                #   holiday-master API 2026-12-31), countdown.
+                                #   has_holidays_for_year feeds the monitor's staleness warning
   system_info.py                # App-dir disk footprint + cache clearing
   logger.py                     # File + console logging
 watchlist/manager.py            # Business-rule layer over DB (limits, uniqueness)
 watchlist/models.py             # Watchlist & Stock dataclasses
-tests/                          # 33 test files, 638 tests
+tests/                          # 34 test files, 646 tests
 ```
 
 ## Running Locally
@@ -365,7 +376,7 @@ After completing any task from `docs/requirements.md`, update both `docs/require
 
 31. **A sort key that groups before it orders makes correct data look missing.** The alerts feed keyed "Latest first" on `(origin == "Sent", time)`, so every live scan match outranked every delivered alert whatever the timestamps said. New Telegram alerts were on disk, parsed and deduped correctly, and still could not reach the top of a list named "Latest first" — the Refresh button got blamed twice. Sort on the quantity the label promises; rows missing that quantity go last, not first and not as zero.
 
-32. **Monitor status is probed with flock, never the PID in the lock file.** The PID is still there, and still parses, long after the process it names has died — a stale lock file would report a crashed monitor as running forever. `alerts/monitor_control.py` tries to TAKE the lock: if that succeeds nobody held it, so nothing is running, and it releases immediately (holding it even briefly would make the Start button beside it believe a duplicate exists). The PID is read only after the lock is shown to be held, and only to signal. Related: the cron entry is `45 3 * * 1-5` in machine local time, and cron does not run jobs missed while the machine was down — if the laptop boots after that slot, the monitor simply never starts that day.
+32. **Monitor status is probed with flock, never the PID in the lock file.** The PID is still there, and still parses, long after the process it names has died — a stale lock file would report a crashed monitor as running forever. `alerts/monitor_control.py` tries to TAKE the lock: if that succeeds nobody held it, so nothing is running, and it releases immediately (holding it even briefly would make the Start button beside it believe a duplicate exists). The PID is read only after the lock is shown to be held, and only to signal. Related: the cron entry is `*/5 * * * 1-5` with the same command — every 5 minutes on weekdays, relying on the single-instance lock, because the old once-a-day `45 3 * * 1-5` slot silently skipped any day WSL was not up at 03:45 (alerts went out on only ~15 of 80 trading days). The monitor therefore exits SILENTLY when the lock is already held — one log line per denied cron attempt would be ~190 lines of noise a day.
 
 33. **The Research Engine harness patches the zone engine — behind an explicit switch, quarantined to harness runners.** `detect_zones` deliberately discards zones whose FUTURE price action invalidates them (M46 forward scan). Correct live; fatal in a backtest (only zones whose stops were never hit survive — an early research run showed literally zero losing zone trades). `research_engine/harness/detectors.py` therefore patches `score_zone` via `enable_backtest_mode()`, which ONLY harness CLI runners call; the harness zone detectors raise if it hasn't been called, and `disable_backtest_mode()` restores the engine. Nothing in `ui/`, `analysis/` or app paths may call it — `tests/test_research_engine.py` enforces this (importing the Research page must leave `score_zone` untouched).
 

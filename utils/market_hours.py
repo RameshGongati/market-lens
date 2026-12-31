@@ -8,7 +8,11 @@ _IST = pytz.timezone("Asia/Kolkata")
 _MARKET_OPEN = time(9, 15)
 _MARKET_CLOSE = time(15, 30)
 
-# NSE/BSE public holidays 2024-2025 (YYYY-MM-DD)
+# NSE/BSE trading holidays 2024-2027 (YYYY-MM-DD). 2026 and 2027 were
+# fetched from NSE's own /api/holiday-master?type=trading (CM segment,
+# year=2027 for the second list) on 2026-12-31 — never written from memory.
+# Dates NSE lists on weekends are kept as returned; the weekday check in
+# is_trading_day makes them redundant but harmless.
 _NSE_HOLIDAYS: set[str] = {
     # 2024
     "2024-01-22", "2024-01-26", "2024-03-08", "2024-03-25",
@@ -21,7 +25,30 @@ _NSE_HOLIDAYS: set[str] = {
     "2025-04-14", "2025-04-18", "2025-05-01", "2025-08-15",
     "2025-08-27", "2025-10-02", "2025-10-02", "2025-10-20",
     "2025-10-21", "2025-11-05", "2025-12-25",
+    # 2026 (NSE holiday-master, verified 2026-12-31)
+    "2026-01-15", "2026-01-26", "2026-02-15", "2026-03-03",
+    "2026-03-21", "2026-03-26", "2026-03-31", "2026-04-03",
+    "2026-04-14", "2026-05-01", "2026-05-28", "2026-06-26",
+    "2026-08-15", "2026-09-14", "2026-10-02", "2026-10-20",
+    "2026-11-08", "2026-11-10", "2026-11-24", "2026-12-25",
+    # 2027 (NSE holiday-master year=2027, verified 2026-12-31)
+    "2027-01-26", "2027-03-06", "2027-03-10", "2027-03-22",
+    "2027-03-26", "2027-04-14", "2027-04-15", "2027-04-19",
+    "2027-05-01", "2027-05-17", "2027-06-16", "2027-08-15",
+    "2027-09-04", "2027-10-02", "2027-10-09", "2027-10-29",
+    "2027-10-30", "2027-11-14", "2027-12-25",
 }
+
+
+def has_holidays_for_year(year: int) -> bool:
+    """Whether the holiday table covers *year* at all.
+
+    The alert monitor warns at start when this is False for the current
+    year: an uncovered year makes every NSE holiday look like a trading
+    day, which once sent eight stale alerts on Christmas (2026-12-25).
+    """
+    prefix = f"{year:04d}-"
+    return any(d.startswith(prefix) for d in _NSE_HOLIDAYS)
 
 
 def get_current_ist_time() -> datetime:

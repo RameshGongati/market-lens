@@ -94,14 +94,20 @@ def start_monitor() -> tuple[bool, str]:
     if not _SCRIPT.exists():
         return False, f"Cannot find {_SCRIPT}."
     try:
-        subprocess.Popen(
-            [sys.executable, str(_SCRIPT)],
-            cwd=str(_PROJECT_ROOT),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        # Append to the same log file the cron line writes, so one file holds
+        # the monitor's full story however it was started. The handle can be
+        # closed right after Popen — the child inherits the file descriptor.
+        log_path = _PROJECT_ROOT / "logs" / "alert_monitor.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as log_handle:
+            subprocess.Popen(
+                [sys.executable, str(_SCRIPT)],
+                cwd=str(_PROJECT_ROOT),
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
     except OSError as exc:
         logger.error("Failed to start alert monitor: %s", exc)
         return False, f"Failed to start the monitor: {exc}"
