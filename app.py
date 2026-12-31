@@ -20,7 +20,7 @@ from ui.pages.market_heatmap import render_market_heatmap
 from ui.pages.pattern_detail import render_pattern_detail
 from ui.pages.pattern_results import render_pattern_results
 from ui.pages.pattern_scanner import render_pattern_scanner
-from ui.pages.placeholders import render_trade_journal_page
+from ui.pages.trade_journal import render_trade_journal_page
 from ui.pages.gap_signals import render_signals_page
 from ui.pages.options_trade_lab import render_options_trade_lab
 from ui.pages.reports_page import render_reports_page

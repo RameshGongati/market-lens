@@ -9,10 +9,10 @@ A separate **Chart Pattern Scanner** sits alongside the GTF engine — triangles
 - **Runtime:** Python 3.12, Streamlit
 - **Data:** yfinance (Yahoo Finance) and jugaad-data (NSE direct) both fully working; 4 other sources scaffolded but not functional
 - **Charts:** Plotly (candlestick + volume subplots with zone/SMA/Fibonacci overlays)
-- **Storage:** SQLite (`~/.market-lens/market_lens.db`, 7 tables) for watchlists, analysis results, alerts, notes, the last-scan snapshot and the pattern-scan cache; JSON (`~/.market-lens/user_preferences.json`) for preferences
+- **Storage:** SQLite (`~/.market-lens/market_lens.db`, 9 tables) for watchlists, analysis results, alerts, notes, the last-scan snapshot, the pattern-scan and gap-scan caches and the trade journal; JSON (`~/.market-lens/user_preferences.json`) for preferences
 - **Alerts:** Telegram Bot API, config in `config/alert_config.json` (gitignored — holds the bot token)
 - **Export:** openpyxl (Excel), reportlab (PDF)
-- **Tests:** pytest (779 tests across 37 files)
+- **Tests:** pytest (819 tests across 38 files)
 - **Dependency note:** `jugaad-data` is installed in the venv but MISSING from `requirements.txt` — a fresh `pip install -r requirements.txt` breaks the Jugaad source. Research-only deps (matplotlib, mplfinance, python-docx) live in `requirements-research.txt` and are NOT needed to run the app
 
 ## Repo Structure
@@ -41,9 +41,21 @@ analysis/
                                 #   day / after 10 / after 20 days (TARGET_DAYS_LATER), measured
                                 #   from the option's ESTIMATED VALUE AT THE ENTRY, not today's
                                 #   premium, cases at or past expiry skipped; and the break-even
-                                #   at expiry (strike +/- premium). target_warning is set when a
-                                #   shown case loses or the break-even lies past Target 1.
-                                #   See Gotcha 37
+                                #   at expiry, ALSO from that estimated value at the entry (strike
+                                #   +/- value at the entry, breakeven_basis "entry"), because the
+                                #   plan buys at the entry: from today's premium the warning fired
+                                #   on nearly every contract. With no IV it falls back to today's
+                                #   premium (basis "premium") and the page says so. target_warning
+                                #   is set when a shown case loses or the break-even lies past
+                                #   Target 1. See Gotcha 37
+  trade_journal.py              # Trade journal arithmetic for BOUGHT STOCK OPTIONS. Pure, no
+                                #   logging, whole paise. Profit = received - paid - charges; % is
+                                #   of the premium paid. prefill_from_plan COPIES the plan and the
+                                #   size into the entry; summarise(trades, practice) never mixes
+                                #   practice with real and says "Too few trades to judge yet" under
+                                #   20 closed (MIN_TRADES_TO_JUDGE). Also the entry/exit checks
+                                #   (exit before entry refused), the expiry caution and the CSV.
+                                #   See Gotcha 38
   short_term.py                 # Legacy single-axis module; only _compute_rsi still used (chart RSI subplot)
   long_term.py, intraday.py     # Legacy single-axis modules — no importers, kept pending review
   zone_engine/                  # Core GTF engine (all zone detection lives here)
@@ -187,7 +199,14 @@ ui/
                                 #   estimated result at Target 1 (losses in the warning colour),
                                 #   the break-even at expiry and the notes. Picks and the chain
                                 #   live in the plain session value optsize_state (Gotcha 29),
-                                #   dropped when another stock is opened
+                                #   dropped when another stock is opened. Ends with "Add to journal"
+  components/journal_add.py     # "Add to journal" form under the options size, once a contract
+                                #   is chosen: prefilled from the plan and the size, the user types
+                                #   the price paid, lots, date, a Practice switch and a note. A cost
+                                #   over the limit is warned about, saved and marked. One form = one
+                                #   token = one save (callback guard + UNIQUE save_token). No
+                                #   logging, no st.rerun(). State: plain session value
+                                #   journal_add_state, started again for another contract
   components/stock_card.py      # build_detail_url() deep-link builder (live).
                                 #   render_stock_card grid is UNREACHABLE — see Gotcha 22
   components/sidebar.py         # Two-axis control panel, market status, watchlist picker,
@@ -232,7 +251,14 @@ ui/
   pages/pattern_results.py      # Pattern results table + scan execution
   pages/pattern_detail.py       # Single-pattern chart with trendline overlays
   pages/pattern_common.py       # Universe resolution + pattern deep-link builder
-  pages/placeholders.py         # Trade Journal — routed, awaiting requirements
+  pages/trade_journal.py        # Trade Journal page (bought stock options): real/practice switch
+                                #   (real by default, never mixed), summary of closed trades with
+                                #   results by exit reason / buy or sell plan / ODD score, open
+                                #   trades with days to expiry and a caution inside 7 days, close /
+                                #   edit / delete (confirm step) / add by hand, CSV download with a
+                                #   money-figures note. Fetches NO prices. Every button acts through
+                                #   a callback and the outcome is shown at page level (Gotchas 29,
+                                #   30). No logging. Replaced placeholders.py, which is deleted
   pages/research_page.py        # Market Lens Research Engine (Findings, Trade Candidates,
                                 #   Run Research placeholder, Engine Config, Validation History).
                                 #   Reads ONLY research_engine.store/importer — never harness
@@ -261,8 +287,12 @@ research_engine/
                                 #   flags only), verdict mapping, intrinsic/time-value split.
                                 #   Read-only detect_zones; no harness imports
   cache/, output/               # Generated data — gitignored, never committed
-storage/database.py             # SQLite CRUD (7 tables, incl. pattern_scans and the
-                                #   single-row latest_analysis_snapshot)
+storage/database.py             # SQLite CRUD (9 tables, incl. pattern_scans, gap_scans, the
+                                #   single-row latest_analysis_snapshot and journal_trades).
+                                #   journal_trades has NO foreign key (deleting a watchlist must
+                                #   never delete a trade), is created by init_db on an existing
+                                #   database without touching other tables, and its functions do
+                                #   not log (Gotcha 38)
 utils/
   helpers.py                    # Currency formatting (format_inr = Indian grouping, for money
                                 #   amounts), stock list loading, company names
@@ -277,7 +307,7 @@ utils/
   logger.py                     # File + console logging
 watchlist/manager.py            # Business-rule layer over DB (limits, uniqueness)
 watchlist/models.py             # Watchlist & Stock dataclasses
-tests/                          # 37 test files, 779 tests (+ pdf_reader.py, a stdlib
+tests/                          # 38 test files, 819 tests (+ pdf_reader.py, a stdlib
                                 #   PDF text reader the export tests share)
 ```
 
@@ -372,7 +402,7 @@ A market/sector heatmap dashboard: 20 index/sector groups (`data/market_heatmap.
 
 ## Next Pending Rules
 
-Phase 1 is complete. In Phase 2, M1 (entry/stop loss/targets) and M7 (ATR buffer) are done in `analysis/trade_plan.py`; M29's Type 2/3 entry mechanics and M50 remain. In Phase 6, M31 position sizing is done for BOUGHT STOCK OPTIONS only (`analysis/position_size.py`); sizing for shares, selling options and multi-leg positions are not built.
+Phase 1 is complete. In Phase 2, M1 (entry/stop loss/targets) and M7 (ATR buffer) are done in `analysis/trade_plan.py`; M29's Type 2/3 entry mechanics and M50 remain. In Phase 6, M31 position sizing is done for BOUGHT STOCK OPTIONS only (`analysis/position_size.py`); sizing for shares, selling options and multi-leg positions are not built. The trade journal for bought stock options is built (`analysis/trade_journal.py`, Gotcha 38); live profit on open trades, partial exits and broker import are not.
 
 See `docs/requirements.md` for the cross-checked GTF roadmap (Phases 1-8) and `docs/REFINEMENT_PLAN.md` for the prioritized implementation plan.
 
@@ -453,6 +483,8 @@ After completing any task from `docs/requirements.md`, update both `docs/require
 36. **A trade plan belongs to the bars it came from.** `build_trade_plan` reads the zones, `current_price` and `atr14` off one analysis result, so call `attach_trade_plan` AFTER the live price is written to that result. Two surfaces can differ without a bug: the scan loads 1y of daily bars and the chart 5y, so the chart may see an older zone (3 of 50 large caps had different levels). `timeframe_text` prints the history for that reason. One zone per stock: the scan table (with its sort, Status/Strength filters and the sidebar screener's score/strength/proximity test), the exports and the chart page's header badge and Setup rail all take their zone from `trade_plan.setup_row`, which is the plan's zone when there is a plan and the highest-scoring zone only when there is none. Never pick `max(zones, key=odd_score)` on a new surface. The dashboard (Best Long / Best Short, Top Opportunities, breadth, the selected-stock card) and the heatmap tile label (`data.market_heatmap.setup_label`, the only copy) read it too. Best Long lists only BUY stocks and Best Short only SELL, so a WAIT stock is never a "best" anything. Only `_zone_state_counts` (near demand / near supply / waiting) is separate on purpose: it counts zones near price, a different question. Alerts fire for zones the plan is not about: always pass the plan through `plan_for_zone`, or a supply alert carries a demand entry. Yahoo prices are 32-bit; compare them to the paisa.
 
 37. **An option's lot size belongs to its expiry MONTH, and the trading money belongs to this machine.** Lot sizes are not in the option chain. They come only from NSE's market-lots file (`data/nse_lot_sizes.py`), which has one column per month because a revision rolls in by expiry: on 2026-12-28 INFY was 400 a lot for the December expiry and 500 for January. Always ask `lot_size_for(table, symbol, expiry)` with the chosen expiry; a blank cell means the stock has no contract that month and is returned as None, never copied from a neighbour. No lot size, no trading money, no trade plan or no usable price each give "no size" with a reason. Zero lots ("too big for your limit") is a real answer and is not one of those. The size is worked out on the Trade Plan tab only and returned to the page: never attach it to an analysis result, because that dict is what the exports, the saved scan and the Telegram alert are built from, and `tests/test_position_size.py` fails if an outward-facing module so much as names the setting. `analysis/position_size.py` and `ui/components/option_sizing.py` do not log at all.
+
+38. **A journal entry is a copy, not a link.** `journal_trades` has no foreign key to `stocks` or `watchlists` on purpose: deleting a watchlist cascades through `stocks` and must never take a trade with it. Every plan number (stock entry, stop loss, targets, zone, ODD score, timeframe, the premium shown, the suggested lots, the loss limit and risk %) is copied into the row when it is saved, so never re-derive one from a later scan or from today's settings — an edit judges `over_limit` against the row's OWN `loss_limit`. No Settings clear button touches the table; `tests/test_trade_journal.py` lists those buttons and fails when a new one appears, so add the new one there. A double click is stopped twice: the save callback acts only while its token is the open form's and unused, and `save_token` is UNIQUE in the table. Practice and real trades are never summed together: go through `of_kind` / `summarise(trades, practice)`, never over the raw list. Money stays on this machine: the three journal modules and the journal functions in `storage/database.py` do not log, nothing in `alerts/`, `alert_monitor.py`, `utils/export.py` or `utils/logger.py` may name the journal, and the only way out is the CSV the user downloads. The columns are called `loss_limit` and `risk_pct` because the position-size privacy test forbids the settings' own names in `storage/database.py`. Two Streamlit traps met here: the page's tab labels are fixed text, because a label carrying a count changes when a trade is closed and `st.tabs` then jumps back to its first tab; and AppTest files an expander that has an icon under `status`, not `expander`.
 
 ## Critical Instruction
 

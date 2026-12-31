@@ -194,7 +194,8 @@ heatmap navigation) can restore the results.
 | `reports_page.py` | F&O results monitor over the earnings calendar, with timing filters |
 | `settings.py` | Status strip, chart/alert/appearance panels, Telegram setup, monitor control, data management |
 | `pattern_scanner.py` / `pattern_results.py` / `pattern_detail.py` / `pattern_common.py` | Chart Pattern Scanner |
-| `watchlist_manager.py`, `placeholders.py` | Watchlists (thin wrapper over `components/watchlist_panel.py`); Trade Journal placeholder |
+| `watchlist_manager.py` | Watchlists (thin wrapper over `components/watchlist_panel.py`) |
+| `trade_journal.py` | Trade Journal for bought stock options — see *Trade Journal* below. Replaced `placeholders.py` (deleted) |
 
 ### Chart Pattern Scanner (`analysis/pattern_*`)
 
@@ -249,6 +250,47 @@ the Research Engine opens as a separate Streamlit session while the dashboard
 keeps working in the original tab. All candidate labels are research
 classifications (TAKE candidate / WAIT / WATCH / REDUCE SIZE / AVOID /
 NO TRADE), never buy/sell recommendations.
+
+### Trade Journal (`analysis/trade_journal.py`, `ui/pages/trade_journal.py`)
+
+A record of bought stock options: what the plan said and what the user did.
+Three layers, each with one job:
+
+- **`analysis/trade_journal.py` — the arithmetic, pure and unlogged.** Money
+  is worked in whole paise. `profit = received - paid - charges`, and the
+  percentage is of the premium paid. `prefill_from_plan` copies the plan and
+  the option size into an entry; `summarise(trades, practice)` gives the
+  count, win rate, average win, average loss, total and the results by exit
+  reason, by buy or sell plan and by ODD score, for ONE kind of trade
+  (practice or real, never both) and adds "Too few trades to judge yet" under
+  20 closed trades. It also owns the entry and exit checks (an exit date
+  before the entry date is refused; a price received of 0 is allowed, for an
+  option that expired worthless), the 7-day expiry caution and the CSV.
+- **`storage/database.py` — the `journal_trades` table.** One row per trade,
+  open until it has an exit. No foreign key (see Storage).
+- **Two UI surfaces.** `ui/components/journal_add.py` is the "Add to journal"
+  form under the Options Position Size section on the Trade Plan tab,
+  prefilled from the plan and the size; the user types the price paid, the
+  lots, the date, a Practice switch and a note. `ui/pages/trade_journal.py`
+  is the page: a real/practice switch, the summary, and four tabs (Open
+  trades, Closed trades, Add a trade by hand, Edit or delete), then the CSV
+  download.
+
+Design rules that must hold:
+
+- **An entry is a copy.** The plan's numbers and the loss limit of the day
+  are stored in the row; later scans and settings changes never alter it.
+- **One form, one save.** Each form carries a token; the save callback acts
+  only while that token is the open form's and unused, and the table's
+  `save_token` column is UNIQUE.
+- **Nothing is fetched.** The page shows no live prices and makes no network
+  call; days to expiry come from the stored expiry date.
+- **Money stays on the machine.** None of the journal code logs, and no
+  alert, export or monitor module refers to the journal. The CSV download is
+  the only way out, and the page says the file holds money figures.
+- **Callbacks, not reruns.** Every button records its outcome in a plain
+  session value and the page draws it at full width on the next run
+  (Gotchas 29 and 30).
 
 ### Data Layer (`data/`)
 
@@ -383,7 +425,7 @@ Telegram zone-proximity notifications, configured on the Settings page.
 
 ### Storage (`storage/database.py`)
 
-SQLite at `~/.market-lens/market_lens.db` with 7 tables:
+SQLite at `~/.market-lens/market_lens.db` with 9 tables:
 - `watchlists` / `stocks` — user watchlist management
 - `analysis_results` — append-only with 20-per-(stock, analysis_type) pruning
 - `latest_analysis_snapshot` — single row (`CHECK (id = 1)`, upserted) holding
@@ -397,6 +439,14 @@ SQLite at `~/.market-lens/market_lens.db` with 7 tables:
 - `pattern_scans` — Chart Pattern Scanner result cache, pruned to the newest
   20. Exists so a Pattern Detail deep link can rebuild results in a new
   browser tab, which is a separate Streamlit session with empty state.
+- `gap_scans` — the Signals page's result cache, for `?gap_scan=` deep links.
+- `journal_trades` — the trade journal: one row per bought option, with a
+  copy of the plan's numbers. Deliberately NO foreign key to `stocks` or
+  `watchlists`, because deleting a watchlist cascades through `stocks` and
+  must never delete a trade. Created by `CREATE TABLE IF NOT EXISTS` in
+  `init_db`, so an existing database gains it on the next start with nothing
+  else touched. `save_token` is UNIQUE (double-save guard). No Settings clear
+  button deletes from it, and its functions do not log.
 
 Note that Telegram alert *deliveries* are NOT in the `alerts` table. The
 monitor runs outside Streamlit and records what it sent as cooldown keys in

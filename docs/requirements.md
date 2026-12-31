@@ -426,10 +426,53 @@ What is built (`analysis/position_size.py`, pure):
   NSE's figure for the chosen expiry's month (`data/nse_lot_sizes.py`).
 - The loss at the plan's stop loss is estimated with Black-Scholes and shown
   for information only; it never changes the size.
+- The result at Target 1 (reached the same day, after 10 days, after 20
+  days) is estimated the same way from the option's estimated value at the
+  entry, for information only.
+- The break-even at expiry is the strike plus (call) or minus (put) that
+  same estimated value at the entry, not today's premium, because the plan
+  buys when the stock reaches the entry (changed 2026-12-31; from today's
+  premium the warning fired on nearly every contract). With no implied
+  volatility it falls back to today's premium and the page says so.
 - Shown on the chart page's Trade Plan tab behind a "Load options" button.
 
 Not built: sizing for shares (the original formula above), selling options,
 multi-leg positions, choosing the best strike, order placement.
+
+### Trade Journal — bought stock options
+
+**DONE (2026-12-31, `feature/simplify-app`, not yet committed).** Options
+pending task 3.
+
+- **Storage.** Table `journal_trades` in `market_lens.db`, no foreign key to
+  stocks or watchlists; an existing database gains it on the next start. No
+  Settings clear button touches it. Money amounts are never logged or sent.
+- **Adding.** "Add to journal" in the Options Position Size section once a
+  contract is chosen, prefilled from the plan and the size (symbol, contract,
+  lot size, suggested lots, stock entry, stop loss, targets, zone side and
+  type, ODD score, timeframe, the premium shown, the loss limit). The user
+  types the price paid per share, the lots and the date (default today, IST),
+  with a "Practice trade" switch (off by default) and an optional note. A
+  cost over the limit is warned about, saved and recorded as over. A double
+  click saves once. A trade taken without a plan can be added by hand on the
+  journal page.
+- **An entry is a copy** of the plan's numbers: later zones or settings never
+  change it.
+- **Journal page.** Open trades (contract, lots, price paid, total paid, the
+  stock's stop loss and targets, days to expiry, a caution within 7 days of
+  expiry; no live prices). Close a trade (price received, 0 allowed; date,
+  not before the entry date; reason: Target 1, Target 2, Stop loss, Took
+  profit early, Cut early, Expired, Other; optional total charges). Closed
+  trades show profit or loss in rupees after charges and as a percentage of
+  the premium paid. Edit any entry; delete with a confirm step.
+- **Summary of closed trades.** Number, win rate, average win, average loss,
+  total, and results by exit reason, by buy or sell plan and by ODD score.
+  Practice and real trades are never mixed: a switch picks one, real by
+  default. Under 20 closed trades it says "Too few trades to judge yet".
+- **CSV download**, with a note that the file contains money figures.
+
+Not built: live profit on open trades, partial exits, selling options,
+multi-leg trades, share trades, broker import, order placement.
 
 ### #33 M32/M33 — R:R + Stop Discipline
 
@@ -574,7 +617,7 @@ scan plus the helpers the pages share — see Gotcha 22 in `CLAUDE.md`.
 | Alerts | `alerts_page.py` | Live zone-proximity matches and the Telegram delivery history |
 | Reports | `reports_page.py` | F&O results monitor — see below |
 | Pattern Scanner | `pattern_scanner.py` / `pattern_results.py` / `pattern_detail.py` | Chart Pattern Scanner — see #31 |
-| Trade Journal | `placeholders.py` | Routed, awaiting requirements |
+| Trade Journal | `trade_journal.py` | Journal for bought stock options: add from the Trade Plan tab or by hand, close, edit, delete, summary, CSV — see *Trade Journal* under Phase 6 |
 | Watchlists / Settings | unchanged | |
 
 **Scan progress** is a standalone page — donut, stock count and five

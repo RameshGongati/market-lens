@@ -357,6 +357,10 @@ def breakeven_at_expiry(option_type: str, strike: float,
     A call held to expiry is worth stock - strike, so it pays back its
     premium at strike + premium. A put is worth strike - stock, so at
     strike - premium. No premium, no break-even.
+
+    *premium* is whatever the option is taken to cost. ``size_position``
+    passes the option's ESTIMATED VALUE AT THE ENTRY, because the plan buys
+    when the stock reaches the entry and the premium then is not today's.
     """
     if premium is None or premium <= 0:
         return None
@@ -420,7 +424,11 @@ def size_position(*, symbol: str, money: Any, risk_pct: Any,
         # Result at Target 1 and break-even at expiry: information only.
         "target": {"available": False, "reason": "Not available without a trade plan."},
         "target1": None,
+        # Break-even at expiry. "entry" = from the option's estimated value
+        # with the stock at the plan's entry; "premium" = from today's
+        # premium, the fallback when that value cannot be estimated.
         "breakeven": breakeven_at_expiry(option_type, strike, premium["price"]),
+        "breakeven_basis": "premium", "breakeven_cost": premium["price"],
         "breakeven_beyond_target": False,
         "target_warning": False,
         "notes": _notes(days),
@@ -450,6 +458,19 @@ def size_position(*, symbol: str, money: Any, risk_pct: Any,
         if lot_size:
             for case in shown:
                 case["result_per_lot"] = case["result_per_share"] * int(lot_size)
+
+        # The plan buys when the stock reaches the ENTRY, and the premium then
+        # is not today's ask: a stock that has to fall to a demand entry
+        # makes the call cheaper on the way. So the break-even is worked out
+        # from the option's estimated value at the entry (the same baseline
+        # as the cases above). Without an IV there is no such estimate and
+        # today's premium stays in place, flagged by ``breakeven_basis``.
+        at_entry = black_scholes_price(
+            option_type, float(plan["entry"]), strike, days,
+            (record or {}).get("iv") or 0.0)
+        if at_entry is not None and at_entry > 0:
+            out["breakeven"] = breakeven_at_expiry(option_type, strike, at_entry)
+            out["breakeven_basis"], out["breakeven_cost"] = "entry", at_entry
         out["breakeven_beyond_target"] = breakeven_beyond_target(
             option_type, out["breakeven"], target1)
         # Warn when reaching the target is not enough: a shown case is a

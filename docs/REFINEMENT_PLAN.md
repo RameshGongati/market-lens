@@ -206,7 +206,7 @@ Confirmed against the code. Ordered by likely impact.
 - `ui/components/alerts_toggle.py:render_alerts_toggle` — see issue 10.
 - `ui/pages/dashboard.py:_render_filter_sort_bar` / `_render_results_grid` and `ui/components/stock_card.py:render_stock_card` — the pre-split results grid (kept pending review, see *Dead Code — Awaiting Review* below).
 - `ui/components/panels.py:pending_panel` — defined, documented, never called.
-- `ui/pages/placeholders.py:render_reports_page` — shadowed by the real `reports_page.py` import in `app.py`.
+- ~~`ui/pages/placeholders.py:render_reports_page`~~ — REMOVED 2026-12-31. The file held only this shadowed function and the Trade Journal placeholder; it was deleted when the journal page was built.
 - `analysis/long_term.py`, `analysis/intraday.py` — legacy single-axis modules with no importers; `analysis/short_term.py` is still imported for `_compute_rsi` (chart RSI subplot) only.
 
 ---
@@ -404,7 +404,17 @@ How many lots of ONE bought call or put fit inside the user's own loss limit.
   value with the stock at Target 1 minus the baseline, for the target reached
   the same day, after 10 days and after 20 days; a case on or after expiry
   day is skipped. Shown per lot, losses in the warning colour, with the
-  break-even at expiry (strike plus premium for a call, minus for a put).
+  break-even at expiry.
+- **Break-even from the entry, not today's premium** (corrected 2026-12-31).
+  The break-even first used today's ask, but the plan buys when the stock
+  reaches the entry, when the premium is different, so the warning showed on
+  nearly every contract. It is now the strike plus (call) or minus (put) the
+  option's estimated value at the entry, the same baseline as the Target 1
+  cases, labelled "Break-even at expiry (bought at the entry)". With no
+  implied volatility it falls back to today's premium and the row says so.
+  Seen on M&M, 25 Jan 2027 expiry, Target 1 3,542.95: the 3,450 call
+  3,450 + 63.99 = 3,513.99, inside Target 1, no warning; the 3,600 call
+  3,600 + 23.18 = 3,623.18, beyond it, warning.
   The page warns "This option could lose money even if the stock reaches
   Target 1." when any shown case is a loss or the break-even lies past
   Target 1. Information only: the number of lots never changes.
@@ -448,7 +458,7 @@ the old code.
 |---|------|--------|
 | 1 | Trade plan on every zone | **DONE** (2026-12-31), see above |
 | 2 | Position sizing from a fixed rupee risk | **DONE for bought stock options** (2026-12-31), see "Options Position Size" below. Roadmap #32 M31. Sizing for shares is still pending |
-| 3 | Trade journal | PENDING. The page is routed but is a placeholder awaiting requirements |
+| 3 | Trade journal | **DONE for bought stock options** (2026-12-31), see "Trade Journal Page" below |
 | 4 | IV rank or percentile per stock | PENDING. No IV history is stored, so daily collection has to start first |
 | 5 | Open-interest view: OI change, put-call ratio, highest-OI strikes | PENDING. The live chain fetch returns OI and volume per strike; nothing aggregates it or keeps the previous day |
 | 6 | Expiry-week and F&O-ban warnings | PENDING. The Options Trade Lab flags a near expiry for one idea; no F&O-ban data is fetched |
@@ -514,10 +524,42 @@ Phase 1 shipped the results monitor on live yfinance data. Deferred:
   like `-143.5%` (observed on INDIGO), which trip the 5% High Impact
   threshold. Consider capping or special-casing.
 
-### Trade Journal Page (PENDING)
+### Trade Journal Page (DONE — 2026-12-31, bought stock options)
 
-Routed and reachable, renders a "not built yet" placeholder. Awaiting the
-requirements for what it should show.
+Options pending task 3. `feature/simplify-app`, not yet committed.
+
+- **Code.** `analysis/trade_journal.py` (all the arithmetic, pure, no
+  logging), table `journal_trades` and its functions in
+  `storage/database.py`, `ui/components/journal_add.py` ("Add to journal" on
+  the Trade Plan tab), `ui/pages/trade_journal.py` (the page).
+  `ui/pages/placeholders.py` is deleted. Tests: `tests/test_trade_journal.py`.
+- **Storage.** No foreign key to stocks or watchlists, so deleting a
+  watchlist cannot delete a trade. `init_db` adds the table to an existing
+  database and touches nothing else. No Settings clear button reaches it.
+- **Adding a trade.** Prefilled from the plan and the size; the user types
+  the price paid per share, the lots, the date, a Practice switch and a
+  note. A cost over the limit is warned about, saved and marked. The plan's
+  numbers are copied into the entry and never change afterwards. A double
+  click saves once (form token, and a UNIQUE token in the table).
+- **Page.** A real/practice switch (real by default; the two are never
+  mixed), the summary of closed trades (number, win rate, average win,
+  average loss, total; by exit reason, by buy or sell plan, by ODD score;
+  "Too few trades to judge yet" under 20 closed), open trades with days to
+  expiry and a caution within 7 days, close / edit / delete with a confirm
+  step, add by hand, and a CSV download with a money-figures note. No live
+  prices are fetched.
+- **Arithmetic.** Profit or loss = price received x lot size x lots, minus
+  price paid x lot size x lots, minus charges. Percentage = profit or loss /
+  total paid.
+- **Seen on 2026-12-31 on a temporary copy of the app data** (test money
+  5,00,000 at 2%, limit 10,000; M&M 25 Jan 2027 3600 CE, 200 a lot):
+  real trade, 1 lot at 42.50 = 8,500 paid; sold at 60.00 = 12,000; charges
+  100; 12,000 - 8,500 - 100 = +3,400, +40.0%. Practice trade, 2 lots at
+  43.05 = 17,220 paid (over the limit: warned, saved, marked); sold at
+  30.00 = 12,000; 12,000 - 17,220 = -5,220, -30.3%. Real summary: 1 closed,
+  100%, total +3,400. Practice summary: 1 closed, 0%, total -5,220.
+- **Not built:** live profit on open trades, partial exits, selling options,
+  multi-leg trades, share trades, broker import, order placement.
 
 ### Alerts Never Persist for Index Watchlists (PENDING)
 

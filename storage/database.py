@@ -109,6 +109,49 @@ def init_db() -> None:
                 results_json   TEXT NOT NULL DEFAULT '[]',
                 created_at     TEXT NOT NULL
             );
+
+            -- Trade journal: one row per bought option. DELIBERATELY no
+            -- foreign key to stocks or watchlists: deleting a watchlist
+            -- cascades through stocks, and a trade that was taken must
+            -- outlive the list it was found on. The plan columns are a COPY
+            -- taken when the trade was saved, never a reference.
+            -- CREATE TABLE IF NOT EXISTS is the whole upgrade path: an
+            -- existing database gains this table and loses nothing.
+            CREATE TABLE IF NOT EXISTS journal_trades (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                save_token      TEXT UNIQUE,
+                created_at      TEXT    NOT NULL,
+                updated_at      TEXT    NOT NULL,
+                is_practice     INTEGER NOT NULL DEFAULT 0,
+                source          TEXT    NOT NULL DEFAULT 'manual',
+                symbol          TEXT    NOT NULL,
+                option_type     TEXT    NOT NULL,
+                strike          REAL    NOT NULL,
+                expiry          TEXT    NOT NULL,
+                lot_size        INTEGER NOT NULL,
+                entry_date      TEXT    NOT NULL,
+                price_paid      REAL    NOT NULL,
+                lots            INTEGER NOT NULL,
+                note            TEXT    NOT NULL DEFAULT '',
+                plan_side       TEXT    NOT NULL DEFAULT '',
+                zone_type       TEXT    NOT NULL DEFAULT '',
+                odd_score       REAL,
+                timeframe       TEXT    NOT NULL DEFAULT '',
+                stock_entry     REAL,
+                stock_stop_loss REAL,
+                stock_target1   REAL,
+                stock_target2   REAL,
+                premium_shown   REAL,
+                premium_source  TEXT    NOT NULL DEFAULT '',
+                suggested_lots  INTEGER,
+                risk_pct        REAL,
+                loss_limit      REAL,
+                over_limit      INTEGER NOT NULL DEFAULT 0,
+                exit_date       TEXT,
+                exit_price      REAL,
+                exit_reason     TEXT,
+                charges         REAL
+            );
             """
         )
     logger.info("Database initialised at %s", _DB_PATH)
@@ -567,6 +610,100 @@ def clear_all_notes() -> None:
     """Delete all stock notes from the database."""
     with _get_conn() as conn:
         conn.execute("DELETE FROM stock_notes")
+
+
+# ---------------------------------------------------------------------------
+# Trade journal
+# ---------------------------------------------------------------------------
+# These functions do NOT log. A journal row holds amounts of the user's own
+# money (price paid, loss limit, charges) and those stay on this machine:
+# out of the log file, and out of anything the alert monitor sends.
+#
+# Nothing else in this module deletes from journal_trades. The "clear"
+# functions above (analysis history, notes) and watchlist deletion never
+# reach it; only delete_journal_trade does, one row at a time.
+
+# Every column a caller may write. id and the two timestamps are set here.
+_JOURNAL_COLUMNS = (
+    "is_practice", "source", "symbol", "option_type", "strike", "expiry",
+    "lot_size", "entry_date", "price_paid", "lots", "note", "plan_side",
+    "zone_type", "odd_score", "timeframe", "stock_entry", "stock_stop_loss",
+    "stock_target1", "stock_target2", "premium_shown", "premium_source",
+    "suggested_lots", "risk_pct", "loss_limit", "over_limit", "exit_date",
+    "exit_price", "exit_reason", "charges",
+)
+
+
+def add_journal_trade(trade: dict[str, Any],
+                      save_token: str | None = None) -> tuple[int, bool]:
+    """Insert one journal entry; return ``(id, created)``.
+
+    *save_token* guards against saving twice: the form that collects a trade
+    carries one token, and a second save with the same token (a double
+    click, a replayed submit) inserts nothing and returns the id of the row
+    the first save made, with ``created`` False. No token means no guard.
+    """
+    columns = [c for c in _JOURNAL_COLUMNS if c in trade]
+    now = _now()
+    with _get_conn() as conn:
+        if save_token:
+            row = conn.execute(
+                "SELECT id FROM journal_trades WHERE save_token = ?",
+                (save_token,)).fetchone()
+            if row:
+                return int(row["id"]), False
+        names = ", ".join(["save_token", "created_at", "updated_at", *columns])
+        marks = ", ".join("?" * (len(columns) + 3))
+        cur = conn.execute(
+            f"INSERT INTO journal_trades ({names}) VALUES ({marks})",
+            (save_token, now, now, *[trade[c] for c in columns]),
+        )
+        return int(cur.lastrowid), True
+
+
+def get_journal_trades() -> list[dict[str, Any]]:
+    """Every journal entry, newest entry date first."""
+    with _get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM journal_trades ORDER BY entry_date DESC, id DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_journal_trade(trade_id: int) -> dict[str, Any] | None:
+    """One journal entry, or None when there is no such row."""
+    with _get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM journal_trades WHERE id = ?", (trade_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def update_journal_trade(trade_id: int, fields: dict[str, Any]) -> bool:
+    """Change the given columns of one entry; True when a row was changed.
+
+    Only columns in ``_JOURNAL_COLUMNS`` are written, so a stray key can
+    never touch the id, the save token or the creation time.
+    """
+    columns = [c for c in _JOURNAL_COLUMNS if c in fields]
+    if not columns:
+        return False
+    assignments = ", ".join(f"{c} = ?" for c in columns)
+    with _get_conn() as conn:
+        cur = conn.execute(
+            f"UPDATE journal_trades SET {assignments}, updated_at = ? WHERE id = ?",
+            (*[fields[c] for c in columns], _now(), trade_id),
+        )
+        return cur.rowcount > 0
+
+
+def delete_journal_trade(trade_id: int) -> bool:
+    """Permanently delete ONE journal entry; True when a row was deleted.
+
+    The page calls this only after its confirm step.
+    """
+    with _get_conn() as conn:
+        cur = conn.execute("DELETE FROM journal_trades WHERE id = ?", (trade_id,))
+        return cur.rowcount > 0
 
 
 # ---------------------------------------------------------------------------

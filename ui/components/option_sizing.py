@@ -20,7 +20,10 @@ Three rules shape the code:
 
 The trading money never leaves the screen: the size is returned to the chart
 page for its "Position Size" row and is not written to the analysis result,
-to a log, to an export or to a Telegram message.
+to a log, to an export or to a Telegram message. The one place a size is
+kept is the trade journal, and only when the user presses "Save to journal"
+(``ui/components/journal_add.py``): the entry copies the loss limit of the
+day into the local database.
 """
 
 from __future__ import annotations
@@ -49,6 +52,7 @@ from data.nse_lot_sizes import (
     month_label,
 )
 from data.nse_options import fetch_option_chain, strike_record
+from ui.components.journal_add import render_add_to_journal
 from ui.components.panels import kv_row, section_title
 from utils.helpers import format_inr
 from utils.market_hours import get_current_ist_time
@@ -256,6 +260,9 @@ def render_option_sizing(symbol: str, result: dict[str, Any]) -> dict[str, Any] 
             lot_size=lot_size_for(lots_table, symbol, expiry), today=today,
         )
         _render_size(size, chain)
+        # Saving this contract to the trade journal: the plan and the size
+        # are copied in, the user types what they actually paid.
+        render_add_to_journal(symbol, plan, size, today)
         return size
 
 
@@ -351,14 +358,20 @@ def _render_target(size: dict[str, Any]) -> None:
 
     breakeven = size.get("breakeven")
     call = size["option_type"] == "CE"
+    # The plan buys at the entry, so the break-even is worked out from the
+    # option's estimated value there. Today's premium is only the fallback
+    # when there is no IV to estimate that value from, and the label says so.
+    from_entry = size.get("breakeven_basis") == "entry"
     if breakeven is not None:
         beyond = size.get("breakeven_beyond_target")
         sign = "+" if call else "\u2212"
+        cost = "est. value at the entry" if from_entry else "today's premium"
         text = (f"{breakeven:,.2f} (strike {size['strike']:,.2f} {sign} "
-                f"premium {size['premium']:,.2f})")
+                f"{cost} {size['breakeven_cost']:,.2f})")
         if beyond:
             text += f" \u00b7 beyond Target 1 of {size['target1']:,.2f}"
-        kv_row("Break-even at expiry", text,
+        kv_row("Break-even at expiry (bought at the entry)" if from_entry
+               else "Break-even at expiry (at today's premium)", text,
                tone=_WARNING_COLOUR if beyond else "")
     if size.get("target_warning"):
         st.warning(TARGET_LOSS_WARNING)
@@ -370,10 +383,20 @@ def _render_target(size: dict[str, Any]) -> None:
             "option would gain or lose if the stock reached Target 1 "
             f"({size['target1']:,.2f}) on the same day or later. "
             + target["assumptions"])
-    if breakeven is not None:
+    if breakeven is not None and from_entry:
         parts.append(
             "Break-even at expiry is the strike "
-            f"{'plus' if call else 'minus'} the premium: where the stock has "
-            "to be on expiry day for the option to be worth what was paid.")
+            f"{'plus' if call else 'minus'} the option's estimated value at "
+            "the entry: where the stock has to be on expiry day for an "
+            "option bought at the entry to be worth what was paid. Today's "
+            "premium is not used, because the plan buys when the stock "
+            "reaches the entry.")
+    elif breakeven is not None:
+        parts.append(
+            "Break-even at expiry is the strike "
+            f"{'plus' if call else 'minus'} TODAY'S premium: with no implied "
+            "volatility for this strike the option's value at the entry "
+            "cannot be estimated, so this is not the break-even of an option "
+            "bought at the entry.")
     if parts:
         st.caption(" ".join(parts))

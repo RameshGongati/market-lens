@@ -932,13 +932,11 @@ def test_a_far_strike_can_lose_at_target_1_when_it_arrives_late():
     near = _mm(3450.0, 95.75)
     assert [c["result_per_lot"] for c in near["target"]["cases"]] == pytest.approx(
         [15804, 11552, 6313], abs=1)
-    # ... but its break-even, 3450 + 95.75 = 3545.75, is 2.80 past Target 1
-    # (3542.95), and that alone is a reason to warn.
-    assert near["breakeven"] == pytest.approx(3545.75)
-    assert near["breakeven_beyond_target"] and near["target_warning"]
-    # At 92.90 the break-even is 3542.90, inside the target: no warning.
-    inside = _mm(3450.0, 92.90)
-    assert not inside["breakeven_beyond_target"] and not inside["target_warning"]
+    # ... and its break-even is worked out from its value at the ENTRY
+    # (72.98 at IV 24%), not from today's ask: 3450 + 72.98 = 3522.98, inside
+    # Target 1 (3542.95). Nothing loses, so nothing is warned about.
+    assert near["breakeven"] == pytest.approx(3522.98, abs=0.01)
+    assert not near["breakeven_beyond_target"] and not near["target_warning"]
 
 
 def test_cases_at_or_past_expiry_are_skipped():
@@ -972,7 +970,9 @@ def test_result_at_target_is_not_available_without_iv():
         assert est["reason"].startswith("Not available: NSE shows no implied")
     size = _size(record={"ask": 20.0, "iv": None})
     assert size["ok"] and size["target"]["available"] is False
-    # The break-even needs no IV: 1300 + 20 = 1320, inside Target 1 (1350).
+    # With no IV the break-even falls back to today's premium and says so:
+    # 1300 + 20 = 1320, inside Target 1 (1350).
+    assert size["breakeven_basis"] == "premium"
     assert size["breakeven"] == 1320.0 and size["target_warning"] is False
     # Without a plan there is neither a target nor a warning.
     no_plan = _size(plan=None)
@@ -996,22 +996,69 @@ def test_break_even_at_expiry_for_a_call_and_a_put():
     assert ps.breakeven_beyond_target("PE", 1280.0, 1250.0) is False
     assert ps.breakeven_beyond_target("CE", None, 1350.0) is False
 
-    # Call, Target 1 = 1350. Ask 20 -> 1320 (inside); ask 60 -> 1360 (beyond).
-    assert _size()["breakeven"] == 1320.0 and not _size()["target_warning"]
-    dear = _size(record={"ask": 60.0, "iv": 25.0})
-    assert dear["breakeven"] == 1360.0 and dear["target_warning"]
-    # Every estimated case still gains, so the warning is the break-even's.
-    assert all(c["result_per_share"] > 0 for c in dear["target"]["cases"])
-    # With no ask the last traded price is the premium: 1300 + 19.50.
-    assert _size(record={"ask": 0, "ltp": 19.5, "iv": 25.0})["breakeven"] == 1319.5
 
-    # Put, Target 1 = 1250. Ask 20 -> 1280 (inside); ask 60 -> 1240 (beyond).
+def test_break_even_is_worked_out_from_the_value_at_the_entry():
+    # The plan buys when the stock reaches the entry, so the break-even uses
+    # the option's estimated value THERE, not today's ask.
+    #
+    # M&M 3450 CE, IV 24.63%: value at the entry (3,407.87, 25 days) = 75.21
+    #   3450 + 75.21 = 3525.21, inside Target 1 (3542.95)  -> no warning
+    #   (today's ask of 103.95 would have said 3553.95, beyond the target)
+    near = _mm(3450.0, 103.95, record={"ask": 103.95, "iv": 24.63})
+    assert near["breakeven_basis"] == "entry"
+    assert near["breakeven_cost"] == pytest.approx(75.21, abs=0.01)
+    assert near["breakeven"] == pytest.approx(3525.21, abs=0.01)
+    assert near["breakeven_cost"] == pytest.approx(near["target"]["value_at_entry"])
+    assert not near["breakeven_beyond_target"] and not near["target_warning"]
+
+    # M&M 3600 CE, IV 24.48%: value at the entry = 27.55
+    #   3600 + 27.55 = 3627.55, beyond Target 1 (3542.95)  -> warning
+    far = _mm(3600.0, 42.95, record={"ask": 42.95, "iv": 24.48})
+    assert far["breakeven_basis"] == "entry"
+    assert far["breakeven"] == pytest.approx(3627.55, abs=0.01)
+    assert far["breakeven_beyond_target"] and far["target_warning"]
+
+    # The ask does not move the break-even any more: only the lots.
+    dear = _mm(3450.0, 250.0, record={"ask": 250.0, "iv": 24.63})
+    assert dear["breakeven"] == near["breakeven"] and not dear["target_warning"]
+
+    # A put, supply plan: entry 1298, Target 1 = 1298 - 2 x 24 = 1250, IV 25%,
+    # 34 days. Beyond means BELOW the target for a put.
     put = dict(plan=_plan("supply"), option_type="PE")
-    cheap = _size(record={"ask": 20.0, "iv": 25.0}, **put)
-    assert cheap["target1"] == 1250.0
-    assert cheap["breakeven"] == 1280.0 and not cheap["target_warning"]
-    dear_put = _size(record={"ask": 60.0, "iv": 25.0}, **put)
+    #   1300 PE: value at the entry 36.56 -> 1300 - 36.56 = 1263.44 (inside)
+    atm = _size(record={"ask": 30.0, "iv": 25.0}, **put)
+    assert atm["target1"] == 1250.0 and atm["breakeven_basis"] == "entry"
+    assert atm["breakeven"] == pytest.approx(1263.44, abs=0.01)
+    assert not atm["breakeven_beyond_target"] and not atm["target_warning"]
+    #   1260 PE: value at the entry 20.19 -> 1260 - 20.19 = 1239.81 (beyond)
+    far_put = _size(strike=1260.0, record={"ask": 15.0, "iv": 25.0}, **put)
+    assert far_put["breakeven"] == pytest.approx(1239.81, abs=0.01)
+    assert far_put["breakeven_beyond_target"] and far_put["target_warning"]
+
+
+def test_break_even_falls_back_to_todays_premium_without_iv():
+    # No IV, no estimated value at the entry: today's premium stands in, and
+    # ``breakeven_basis`` says so. Call, Target 1 = 1350.
+    cheap = _size(record={"ask": 20.0, "iv": None})          # 1300 + 20 = 1320
+    assert (cheap["breakeven_basis"], cheap["breakeven_cost"]) == ("premium", 20.0)
+    assert cheap["breakeven"] == 1320.0 and not cheap["target_warning"]
+    dear = _size(record={"ask": 60.0, "iv": None})           # 1300 + 60 = 1360
+    assert dear["breakeven"] == 1360.0 and dear["target_warning"]
+    # With no ask either, the last traded price is the premium: 1300 + 19.50.
+    last = _size(record={"ask": 0, "ltp": 19.5, "iv": 0})
+    assert last["breakeven_basis"] == "premium" and last["breakeven"] == 1319.5
+    # Put, Target 1 = 1250: 1300 - 20 = 1280 (inside), 1300 - 60 = 1240 (beyond).
+    put = dict(plan=_plan("supply"), option_type="PE")
+    assert _size(record={"ask": 20.0, "iv": None}, **put)["breakeven"] == 1280.0
+    dear_put = _size(record={"ask": 60.0, "iv": None}, **put)
     assert dear_put["breakeven"] == 1240.0 and dear_put["target_warning"]
+    # Neither an IV nor a price: no break-even at all.
+    nothing = _size(record={"ask": 0, "ltp": 0, "iv": None})
+    assert nothing["breakeven"] is None and not nothing["target_warning"]
+    # No plan, no entry to buy at: today's premium, and never a warning.
+    no_plan = _size(plan=None)
+    assert no_plan["breakeven_basis"] == "premium" and no_plan["breakeven"] == 1320.0
+    assert not no_plan["target_warning"]
 
 
 def test_the_target_estimate_never_changes_the_lots():
@@ -1057,14 +1104,17 @@ def test_the_page_shows_the_result_at_target_1_and_the_break_even(nse):
     late = _markdown_with(at, "Est. result at Target 1, after 20 days")
     assert "+\u20b98,068 per lot" in late
     assert "#B4791A" not in late                            # a gain: no warning colour
-    #   break-even 1300 + 40 = 1340, inside Target 1
-    breakeven = _markdown_with(at, "Break-even at expiry")
-    assert "1,340.00 (strike 1,300.00 + premium 40.00)" in breakeven
+    #   break-even 1300 + 44.59 (value at the entry, not the 40.00 ask)
+    #   = 1344.59, inside Target 1
+    breakeven = _markdown_with(at, "Break-even at expiry (bought at the entry)")
+    assert "1,344.59 (strike 1,300.00 + est. value at the entry 44.59)" in breakeven
     assert "beyond Target 1" not in page and "#B4791A" not in breakeven
     assert ps.TARGET_LOSS_WARNING not in page
     assert "if the stock reached Target 1 (1,350.00)" in page
     assert "at the entry (44.59 a share), not today's premium" in page
-    assert "Break-even at expiry is the strike plus the premium" in page
+    assert ("Break-even at expiry is the strike plus the option's estimated "
+            "value at the entry") in page
+    assert "Today's premium is not used" in page
     # One lot, as before: none of this touched the size.
     assert ">1 lot<" in page and _row(at) == "row: 1 lot of 1300 CE (23 Feb)"
 
@@ -1096,31 +1146,39 @@ def test_a_far_strike_shows_the_loss_and_the_warning(nse, monkeypatch):
     loss = _markdown_with(at, "Est. result at Target 1, after 20 days")
     assert "\u2212\u20b9934 per lot \u00b7 \u2212\u20b94,670 for 5 lots" in loss
     assert "#B4791A" in loss                                # the warning colour
-    #   break-even 1420 + 8 = 1428, past Target 1 (1350)
-    breakeven = _markdown_with(at, "Break-even at expiry")
-    assert ("1,428.00 (strike 1,420.00 + premium 8.00) \u00b7 beyond Target 1 "
-            "of 1,350.00") in breakeven
+    #   break-even 1420 + 7.71 (value at the entry) = 1427.71, past Target 1
+    breakeven = _markdown_with(at, "Break-even at expiry (bought at the entry)")
+    assert ("1,427.71 (strike 1,420.00 + est. value at the entry 7.71) "
+            "\u00b7 beyond Target 1 of 1,350.00") in breakeven
     assert "#B4791A" in breakeven
     assert [w.value for w in at.warning] == [ps.TARGET_LOSS_WARNING]
 
 
 def test_a_put_and_a_strike_without_iv_on_the_page(nse):
-    # February 1320 CE: no ask, last traded 31.00, no IV. No estimate, but
-    # the break-even still stands: 1320 + 31 = 1351, 1.00 past Target 1.
+    # February 1320 CE: no ask, last traded 31.00, no IV. No estimate, so
+    # the break-even falls back to today's premium and the label says so:
+    # 1320 + 31 = 1351, 1.00 past Target 1.
     at = _load(AppTest.from_function(_app).run())
     at.selectbox[1].select(1320.0).run()
     row = _markdown_with(at, "Est. result at Target 1")
     assert "Not available: NSE shows no implied volatility" in row
-    assert "1,351.00 (strike 1,320.00 + premium 31.00)" in _page(at)
+    # (the row is HTML, so its apostrophes are escaped)
+    fallback = _markdown_with(at, "Break-even at expiry (at today&#x27;s premium)")
+    assert "1,351.00 (strike 1,320.00 + today&#x27;s premium 31.00)" in fallback
+    assert "bought at the entry)" not in _page(at)
+    assert "the strike plus TODAY'S premium" in _page(at)
     assert ps.TARGET_LOSS_WARNING in [w.value for w in at.warning]
 
-    # Supply plan: February 1300 PE asks 30. Break-even 1300 - 30 = 1270,
-    # above Target 1 (1250), so the put pays back before the target.
+    # Supply plan: February 1300 PE, value at the entry (1298) 36.56.
+    # Break-even 1300 - 36.56 = 1263.44, above Target 1 (1250), so the put
+    # pays back before the target.
     at = AppTest.from_function(_app)
     at.session_state["side"] = "supply"
     at = _load(at.run())
     page = _page(at)
-    assert "1,270.00 (strike 1,300.00 \u2212 premium 30.00)" in page
-    assert "Break-even at expiry is the strike minus the premium" in page
+    assert ("1,263.44 (strike 1,300.00 \u2212 est. value at the entry 36.56)"
+            in page)
+    assert ("Break-even at expiry is the strike minus the option's estimated "
+            "value at the entry") in page
     assert "if the stock reached Target 1 (1,250.00)" in page
     assert ps.TARGET_LOSS_WARNING not in page
