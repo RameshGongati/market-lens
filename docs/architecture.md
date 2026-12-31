@@ -311,11 +311,20 @@ constituents' `change_pct` (`source="basket"`). Caching lives in the UI layer
 
 #### `data/nse_indices.py`
 Refreshes `data/predefined_watchlists.json` from live NSE: index constituents
-from niftyindices.com CSVs, the F&O list from the NSE OI-spurts API (needs a
-session cookie). Behind a sidebar button, no caching. NOTE: it rewrites the
-**git-tracked** JSON in place, and does not invalidate
-`utils.helpers.load_predefined_watchlists`'s `lru_cache`, so the running
-process may keep serving the pre-refresh list.
+from niftyindices.com CSVs, the F&O list from NSE's **official underlying
+list** (`/api/underlying-information`, `data.UnderlyingList`), with the
+OI-spurts feed kept as a fallback only — the OI feed lists just underlyings
+with traded OI, so it ran 7 stocks short on 2026-12-30, the day new F&O
+entrants were added. Behind a sidebar button, no caching of its own. The NSE
+session resolves the live host from the homepage's final URL
+(`www.nseindia.com` 301s to `www.nseindia.in` since Dec 2026) and uses it for
+the API calls and the Referer. Safety behaviour: a fetched F&O list below 80%
+of the saved count is treated as a failed fetch (the saved list is kept); the
+**git-tracked** JSON is rewritten only when a list actually changed, written
+atomically (temp file + replace); and after a changing write the refresh
+clears `utils.helpers.load_predefined_watchlists`'s `lru_cache`, so the
+running process serves the new lists without a restart. Still by design: the
+file is git-tracked, so a refresh dirties the working tree.
 
 #### `data/market_indices.py` / `data/earnings_calendar.py`
 NIFTY 50 / BANK NIFTY snapshots plus the 20-EMA market bias; and the results

@@ -12,7 +12,7 @@ A separate **Chart Pattern Scanner** sits alongside the GTF engine — triangles
 - **Storage:** SQLite (`~/.market-lens/market_lens.db`, 7 tables) for watchlists, analysis results, alerts, notes, the last-scan snapshot and the pattern-scan cache; JSON (`~/.market-lens/user_preferences.json`) for preferences
 - **Alerts:** Telegram Bot API, config in `config/alert_config.json` (gitignored — holds the bot token)
 - **Export:** openpyxl (Excel), reportlab (PDF)
-- **Tests:** pytest (613 tests across 32 files)
+- **Tests:** pytest (623 tests across 32 files)
 - **Dependency note:** `jugaad-data` is installed in the venv but MISSING from `requirements.txt` — a fresh `pip install -r requirements.txt` breaks the Jugaad source. Research-only deps (matplotlib, mplfinance, python-docx) live in `requirements-research.txt` and are NOT needed to run the app
 
 ## Repo Structure
@@ -91,8 +91,16 @@ data/
                                 #   (measured as noise); flags fire only at validated thresholds
   market_heatmap.py             # Heatmap universe: 20 index/sector groups, batched Yahoo quotes,
                                 #   unweighted-basket fallback for patchy sector indices
-  nse_indices.py                # Refreshes predefined_watchlists.json from live NSE (writes the
-                                #   TRACKED repo file; does not invalidate helpers' lru_cache)
+  nse_indices.py                # Refreshes predefined_watchlists.json from live NSE: writes the
+                                #   TRACKED repo file ATOMICALLY, only when a list changed, then
+                                #   clears load_predefined_watchlists' lru_cache so open pages see
+                                #   new counts without a restart. F&O list from the OFFICIAL
+                                #   /api/underlying-information (data.UnderlyingList); OI-spurts is
+                                #   fallback only — it lists just traded-OI underlyings and ran 7
+                                #   stocks short the day new F&O entrants joined (2026-12-30). A
+                                #   plausibility guard (<80% of saved count = failed) stops a
+                                #   truncated response wiping the universe. The NSE host is
+                                #   resolved from the homepage's final URL (.com 301s to .in)
   nse_options.py                # Live NSE option chain (jugaad NSELive) — EXPLICIT fetch only,
                                 #   20s thread timeout, IV==0 treated as missing, never raises.
                                 #   NSE's v3 endpoint serves ONE expiry per request (defaulting to
@@ -182,7 +190,7 @@ utils/
   logger.py                     # File + console logging
 watchlist/manager.py            # Business-rule layer over DB (limits, uniqueness)
 watchlist/models.py             # Watchlist & Stock dataclasses
-tests/                          # 32 test files, 613 tests
+tests/                          # 32 test files, 623 tests
 ```
 
 ## Running Locally

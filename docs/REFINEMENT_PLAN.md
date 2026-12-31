@@ -179,9 +179,9 @@ doing real work.
 
 ---
 
-## Known Issues (found in the 2026-08-12 codebase audit, not yet fixed)
+## Known Issues (found in the 2026-08-12 codebase audit; fixed rows are marked)
 
-Confirmed against the code; none has a fix committed. Ordered by likely impact.
+Confirmed against the code. Ordered by likely impact.
 
 | # | Issue | Detail |
 |---|-------|--------|
@@ -191,11 +191,12 @@ Confirmed against the code; none has a fix committed. Ordered by likely impact.
 | 4 | **`alert_monitor._run_cycle` double-writes the config** | `_flush_history` re-reads/merges/saves per alert precisely to avoid overwrites, but the end of the cycle calls `save_alert_config(config)` with the stale object loaded at cycle start — reintroducing the overwrite hazard for every non-`alert_history` key. |
 | 5 | **Zone-proximity math implemented twice** | `alerts/zone_alert_checker.check_zone_alerts` and `alert_monitor._run_cycle` contain independent copies of the same distance/filter logic; a fix to one silently diverges from the other. The monitor could build its results dict and call the checker. |
 | 6 | **`jugaad-data` missing from `requirements.txt`** | Installed in the venv (0.33.1) but not listed, so a fresh `pip install -r requirements.txt` produces a broken Jugaad source. |
-| 7 | **NSE index refresh dirties the repo and serves stale data** | `data/nse_indices.refresh_all_watchlists()` rewrites the git-tracked `data/predefined_watchlists.json` in place, and does not invalidate `utils.helpers.load_predefined_watchlists`'s `lru_cache(maxsize=1)`, so the running process keeps serving the pre-refresh list. |
+| 7 | **FIXED (2026-12-31, feature/simplify-app) — NSE index refresh served stale data** | The stale-data half is fixed: `refresh_all_watchlists()` now clears `load_predefined_watchlists`'s `lru_cache` after a changing write, rewrites the file atomically and only when a list changed, pulls the F&O list from NSE's official `/api/underlying-information` (OI-spurts demoted to fallback), guards against implausibly small responses, and resolves the NSE host from the homepage redirect (`.com` → `.in`). The repo-dirtying half is by design (the JSON is git-tracked) and stays. |
 | 8 | **Stale comment contradicts Gotcha 7** | `analysis/demand_supply.py:203-205` still describes `filter_zones` output as "overlaps merged" — merging is deliberately never invoked (dropped M65). A reader following the comment would conclude the merge is live. |
 | 9 | **Settings "Last Used Selections" label is stale** | Preferences have been restored at launch since `1eaf15c`; the label (and the block's framing) still describes the old recorded-only behaviour. |
 | 10 | **`alerts_on` has no sidebar UI** | `ui/components/alerts_toggle.py` lost its caller; the flag is still read by `run_scan` and persisted by the Run button, but nothing in the sidebar renders a toggle to change it. |
 | 11 | **Pattern results export built eagerly** | `pattern_results._render_export_bar` builds both the Excel and the PDF bytes on every rerun (`st.download_button(data=...)` is eager), whether or not anyone exports. |
+| 12 | **jugaad `NSELive` broken by NSE's `.com` → `.in` move (found 2026-12-31)** | NSE's homepage now 301s `www.nseindia.com` → `www.nseindia.in`, and jugaad-data's `NSELive` hardcodes a `Host: www.nseindia.com` header that requests keeps even after following the redirect — every `NSELive` API call (`all_indices`, `equities_option_chain`, `stock_quote`) gets a non-JSON edge page. Affected features: the dashboard index tiles' live NSE level overlay (`market_indices.fetch_nse_index_quotes`), the Options Trade Lab live chain (`data/nse_options.py`), and the heatmap's NSE-first mover revalidation. All degrade gracefully by design: index tiles fall back to Yahoo values, the Trade Lab shows its proxy-metrics warning, mover repair falls back to Yahoo fast quotes behind its circuit breaker. jugaad's historical `stock_df` and the NSE bhavcopy still work (verified 2026-12-31). Fix options when taken up: wrap/patch the `NSELive` session's `Host` header or base URL (without modifying the installed library in place), or replace the affected calls with the app's own host-resolving session as `data/nse_indices.py` now does. |
 
 ### Dead code inventory (confirmed no importers/callers)
 
