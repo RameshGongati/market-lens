@@ -396,6 +396,18 @@ How many lots of ONE bought call or put fit inside the user's own loss limit.
 - **Estimated loss at the stop loss.** Black-Scholes at the plan's entry and
   at its stop loss, the strike's own IV unchanged, today's days to expiry,
   interest rate 6.5% and no dividend (named constants). Information only.
+- **Estimated result at Target 1** (added 2026-12-31). A cheap, far strike
+  can fit the loss limit and still lose money when the stock reaches the
+  target, because time value drains on the way. Same Black-Scholes function,
+  IV and constants. Baseline = the option's estimated value with the stock at
+  the plan's entry and today's days to expiry (NOT today's premium). Result =
+  value with the stock at Target 1 minus the baseline, for the target reached
+  the same day, after 10 days and after 20 days; a case on or after expiry
+  day is skipped. Shown per lot, losses in the warning colour, with the
+  break-even at expiry (strike plus premium for a call, minus for a put).
+  The page warns "This option could lose money even if the stock reaches
+  Target 1." when any shown case is a loss or the break-even lies past
+  Target 1. Information only: the number of lots never changes.
 - **Where.** Chart page, Trade Plan tab, under the plan, behind a "Load
   options" button (nothing is fetched on page load). Demand plan = call,
   supply plan = put. Default strike nearest the stock price; default expiry

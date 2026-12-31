@@ -12,7 +12,7 @@ A separate **Chart Pattern Scanner** sits alongside the GTF engine — triangles
 - **Storage:** SQLite (`~/.market-lens/market_lens.db`, 7 tables) for watchlists, analysis results, alerts, notes, the last-scan snapshot and the pattern-scan cache; JSON (`~/.market-lens/user_preferences.json`) for preferences
 - **Alerts:** Telegram Bot API, config in `config/alert_config.json` (gitignored — holds the bot token)
 - **Export:** openpyxl (Excel), reportlab (PDF)
-- **Tests:** pytest (770 tests across 37 files)
+- **Tests:** pytest (779 tests across 37 files)
 - **Dependency note:** `jugaad-data` is installed in the venv but MISSING from `requirements.txt` — a fresh `pip install -r requirements.txt` breaks the Jugaad source. Research-only deps (matplotlib, mplfinance, python-docx) live in `requirements-research.txt` and are NOT needed to run the app
 
 ## Repo Structure
@@ -35,8 +35,15 @@ analysis/
                                 #   floor(money x risk % / (premium x lot size)); the WHOLE premium
                                 #   is the loss. Zero lots is an answer; a missing input (money,
                                 #   plan, lot size, price) is "no size" + reason, never an
-                                #   estimate. Black-Scholes loss at the stop loss is information
-                                #   only (assumptions are named constants). See Gotcha 37
+                                #   estimate. Three Black-Scholes figures are information only
+                                #   and never change the lots (assumptions are named constants):
+                                #   loss at the stop loss; result at Target 1 reached the same
+                                #   day / after 10 / after 20 days (TARGET_DAYS_LATER), measured
+                                #   from the option's ESTIMATED VALUE AT THE ENTRY, not today's
+                                #   premium, cases at or past expiry skipped; and the break-even
+                                #   at expiry (strike +/- premium). target_warning is set when a
+                                #   shown case loses or the break-even lies past Target 1.
+                                #   See Gotcha 37
   short_term.py                 # Legacy single-axis module; only _compute_rsi still used (chart RSI subplot)
   long_term.py, intraday.py     # Legacy single-axis modules — no importers, kept pending review
   zone_engine/                  # Core GTF engine (all zone detection lives here)
@@ -176,7 +183,9 @@ ui/
                                 #   is filled after the Trade Plan tab has sized the option
   components/option_sizing.py   # Options Position Size section under the plan on the Trade Plan
                                 #   tab: "Load options" button (the only fetch), expiry/strike
-                                #   pickers, the size and its notes. Picks and the loaded chain
+                                #   pickers, the size, the estimated loss at the stop loss, the
+                                #   estimated result at Target 1 (losses in the warning colour),
+                                #   the break-even at expiry and the notes. Picks and the chain
                                 #   live in the plain session value optsize_state (Gotcha 29),
                                 #   dropped when another stock is opened
   components/stock_card.py      # build_detail_url() deep-link builder (live).
@@ -268,7 +277,7 @@ utils/
   logger.py                     # File + console logging
 watchlist/manager.py            # Business-rule layer over DB (limits, uniqueness)
 watchlist/models.py             # Watchlist & Stock dataclasses
-tests/                          # 37 test files, 770 tests (+ pdf_reader.py, a stdlib
+tests/                          # 37 test files, 779 tests (+ pdf_reader.py, a stdlib
                                 #   PDF text reader the export tests share)
 ```
 

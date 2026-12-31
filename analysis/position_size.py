@@ -17,8 +17,10 @@ smaller than the premium is a safe figure to size on.
 
 Separately, and FOR INFORMATION ONLY, the module estimates what the option
 would lose if the stock went from the plan's entry to its stop loss
-(Black-Scholes, see ``estimated_loss_at_stop``). That figure never changes
-the number of lots.
+(Black-Scholes, see ``estimated_loss_at_stop``), and what it would gain or
+lose if the stock reached Target 1 today or some days later (see
+``estimated_result_at_target``), with the break-even at expiry beside it.
+None of those figures ever changes the number of lots.
 
 What this module will not do: estimate a missing input. No trading money, no
 trade plan, no lot size or no usable price each return "no size" with the
@@ -54,6 +56,14 @@ PHYSICAL_SETTLEMENT_DAYS = 7
 INTEREST_RATE = 0.065        # assumed annual risk-free rate, continuously compounded
 DIVIDEND_YIELD = 0.0         # no dividend assumed before expiry
 DAYS_PER_YEAR = 365          # calendar days; expiry is counted in calendar days
+
+# ---- the estimated result at Target 1 --------------------------------------
+# Days after today on which the stock is imagined to reach Target 1. An option
+# loses time value while the stock travels, so a cheap, far strike can fit the
+# loss limit and still lose money when the target is reached late.
+TARGET_DAYS_LATER = (0, 10, 20)
+TARGET_LOSS_WARNING = ("This option could lose money even if the stock "
+                       "reaches Target 1.")
 
 NOT_A_RECOMMENDATION = "Calculated from your own settings, not a recommendation."
 
@@ -235,6 +245,13 @@ def black_scholes_price(option_type: str, spot: float, strike: float,
     return strike_pv * _norm_cdf(-d2) - spot_pv * _norm_cdf(-d1)
 
 
+def _pricing_assumptions(iv_pct: float, days: int) -> str:
+    """The Black-Scholes inputs, in words. One sentence for every estimate."""
+    return (f"Black-Scholes with this strike's IV of {float(iv_pct):.1f}% "
+            f"unchanged, {days} days to expiry as of today, an interest rate "
+            f"of {INTEREST_RATE * 100:.1f}% and no dividend.")
+
+
 def estimated_loss_at_stop(option_type: str, strike: float, iv_pct: float | None,
                            days: int, entry: float, stop_loss: float,
                            ) -> dict[str, Any]:
@@ -267,11 +284,95 @@ def estimated_loss_at_stop(option_type: str, strike: float, iv_pct: float | None
         "loss_per_share": max(at_entry - at_stop, 0.0),
         "iv_pct": float(iv_pct),
         "days": days,
-        "assumptions": (
-            f"Black-Scholes with this strike's IV of {float(iv_pct):.1f}% "
-            f"unchanged, {days} days to expiry as of today, an interest rate "
-            f"of {INTEREST_RATE * 100:.1f}% and no dividend."),
+        "assumptions": _pricing_assumptions(iv_pct, days),
     }
+
+
+def estimated_result_at_target(option_type: str, strike: float,
+                               iv_pct: float | None, days: int, entry: float,
+                               target1: float) -> dict[str, Any]:
+    """What one share's worth of the option gains or loses at Target 1.
+
+    BASELINE: the option's Black-Scholes value with the stock at the plan's
+    ENTRY and today's days to expiry. It is the estimated value at the entry,
+    NOT today's premium: the trade is taken when the stock reaches the entry,
+    and that is the price being compared against.
+
+    RESULT: the option's value with the stock at TARGET 1, minus the
+    baseline, once for each of ``TARGET_DAYS_LATER`` (the target reached the
+    same day, after 10 days, after 20 days). Each later case has that many
+    fewer days to expiry and so less time value. A case that falls on or
+    after the expiry day is skipped, not priced.
+
+    Same strike IV, unchanged, and the same constants as the estimated loss.
+    Information only: sizing never uses it. Without an implied volatility
+    there is no estimate.
+    """
+    if not iv_pct or iv_pct <= 0:
+        return {"available": False,
+                "reason": "Not available: NSE shows no implied volatility "
+                          "for this strike."}
+    baseline = black_scholes_price(option_type, entry, strike, days, iv_pct)
+    if baseline is None:
+        return {"available": False,
+                "reason": "Not available: the option could not be priced."}
+    cases: list[dict[str, Any]] = []
+    skipped: list[int] = []
+    for later in TARGET_DAYS_LATER:
+        days_left = days - later
+        value = (black_scholes_price(option_type, target1, strike, days_left, iv_pct)
+                 if days_left > 0 else None)
+        if value is None:
+            skipped.append(later)       # at or past expiry: nothing to price
+            continue
+        cases.append({
+            "days_later": later, "days_left": days_left,
+            "label": "same day" if later == 0 else f"after {later} days",
+            "value_at_target": value,
+            # Positive is a gain, negative a loss.
+            "result_per_share": value - baseline,
+        })
+    if not cases:
+        return {"available": False,
+                "reason": "Not available: this option expires today."}
+    return {
+        "available": True, "reason": "",
+        "value_at_entry": baseline,
+        "cases": cases, "skipped": skipped,
+        "iv_pct": float(iv_pct), "days": days,
+        "assumptions": (
+            f"Each figure is the option's estimated value with the stock at "
+            f"Target 1 on that day, minus its estimated value with the stock "
+            f"at the entry ({baseline:,.2f} a share), not today's premium. "
+            + _pricing_assumptions(iv_pct, days)
+            + (" Cases on or after the expiry day are left out."
+               if skipped else "")),
+    }
+
+
+def breakeven_at_expiry(option_type: str, strike: float,
+                        premium: float | None) -> float | None:
+    """The stock price at expiry where the option is worth what was paid.
+
+    A call held to expiry is worth stock - strike, so it pays back its
+    premium at strike + premium. A put is worth strike - stock, so at
+    strike - premium. No premium, no break-even.
+    """
+    if premium is None or premium <= 0:
+        return None
+    return strike + premium if option_type == "CE" else strike - premium
+
+
+def breakeven_beyond_target(option_type: str, breakeven: float | None,
+                            target1: float) -> bool:
+    """True when the stock must go PAST Target 1 to break even at expiry.
+
+    Above the target for a call, below it for a put. Exactly at the target is
+    not beyond it.
+    """
+    if breakeven is None:
+        return False
+    return breakeven > target1 if option_type == "CE" else breakeven < target1
 
 
 # ----------------------------------------------------------------- the sizing
@@ -316,6 +417,12 @@ def size_position(*, symbol: str, money: Any, risk_pct: Any,
         "risk_pct": clean_risk_pct(risk_pct), "limit": limit,
         "lots": None, "total_cost": None, "headline": "",
         "estimate": {"available": False, "reason": "Not available without a trade plan."},
+        # Result at Target 1 and break-even at expiry: information only.
+        "target": {"available": False, "reason": "Not available without a trade plan."},
+        "target1": None,
+        "breakeven": breakeven_at_expiry(option_type, strike, premium["price"]),
+        "breakeven_beyond_target": False,
+        "target_warning": False,
         "notes": _notes(days),
     }
 
@@ -333,6 +440,23 @@ def size_position(*, symbol: str, money: Any, risk_pct: Any,
         if out["estimate"]["available"] and lot_size:
             out["estimate"]["loss_per_lot"] = (
                 out["estimate"]["loss_per_share"] * int(lot_size))
+
+        target1 = float(plan["target1"])
+        out["target1"] = target1
+        out["target"] = estimated_result_at_target(
+            option_type, strike, (record or {}).get("iv"), days,
+            float(plan["entry"]), target1)
+        shown = out["target"].get("cases", [])
+        if lot_size:
+            for case in shown:
+                case["result_per_lot"] = case["result_per_share"] * int(lot_size)
+        out["breakeven_beyond_target"] = breakeven_beyond_target(
+            option_type, out["breakeven"], target1)
+        # Warn when reaching the target is not enough: a shown case is a
+        # loss, or the break-even at expiry lies past the target.
+        out["target_warning"] = (
+            any(case["result_per_share"] < 0 for case in shown)
+            or out["breakeven_beyond_target"])
 
     # Missing inputs, most basic first. None of them is ever estimated.
     if not has_plan:
@@ -359,4 +483,6 @@ def size_position(*, symbol: str, money: Any, risk_pct: Any,
         out["headline"] = f"{lots} lot{'' if lots == 1 else 's'}"
     if out["estimate"].get("available"):
         out["estimate"]["loss_total"] = out["estimate"]["loss_per_lot"] * lots
+    for case in out["target"].get("cases", []):
+        case["result_total"] = case["result_per_lot"] * lots
     return out

@@ -31,6 +31,7 @@ import streamlit as st
 
 from analysis.position_size import (
     NOT_A_RECOMMENDATION,
+    TARGET_LOSS_WARNING,
     clean_money,
     clean_risk_pct,
     contract_choices,
@@ -66,6 +67,13 @@ def _money(amount: float | None) -> str:
     if amount is None:
         return "\u2014"
     return format_inr(amount, 0 if float(amount).is_integer() else 2)
+
+
+def _signed_money(amount: float, decimals: int = 0) -> str:
+    """Rupees with the sign in front: "+₹8,795" for a gain, "−₹1,512" for a loss."""
+    value = round(amount, decimals)
+    sign = "+" if value > 0 else "\u2212" if value < 0 else ""
+    return sign + format_inr(abs(value), decimals)
 
 
 def _state_for(symbol: str) -> dict[str, Any] | None:
@@ -302,9 +310,70 @@ def _render_size(size: dict[str, Any], chain: dict[str, Any]) -> None:
             "option would lose if the stock went from the plan's entry to "
             "its stop loss. " + estimate["assumptions"])
 
+    _render_target(size)
+
     for note in size["notes"]:
         st.caption(note)
     stamp = chain.get("chain_timestamp") or chain.get("fetched_at") or ""
     if stamp:
         st.caption(f"Option chain as of {stamp}.")
     st.caption(f"**{NOT_A_RECOMMENDATION}**")
+
+
+def _render_target(size: dict[str, Any]) -> None:
+    """Estimated result at Target 1, the break-even at expiry and the warning.
+
+    One row per case (target reached the same day, after 10 days, after 20
+    days), per lot, a loss in the warning colour. Information only: nothing
+    here changes the lots above.
+    """
+    target = size["target"]
+    label = "Est. result at Target 1"
+    if not target.get("available"):
+        kv_row(label, target["reason"])
+    else:
+        many = size["ok"] and size["lots"] > 1
+        for case in target["cases"]:
+            per_lot = case.get("result_per_lot")
+            if per_lot is None:
+                # No lot size for this month: the per-share figure is all
+                # there is, and it is still worth showing.
+                amount = round(case["result_per_share"], 2)
+                text = f"{_signed_money(amount, 2)} per share"
+            else:
+                amount = round(per_lot)
+                text = f"{_signed_money(amount)} per lot"
+                if many:
+                    text += (f" \u00b7 {_signed_money(case['result_total'])} "
+                             f"for {size['lots']} lots")
+            kv_row(f"{label}, {case['label']}", text,
+                   tone=_WARNING_COLOUR if amount < 0 else "")
+
+    breakeven = size.get("breakeven")
+    call = size["option_type"] == "CE"
+    if breakeven is not None:
+        beyond = size.get("breakeven_beyond_target")
+        sign = "+" if call else "\u2212"
+        text = (f"{breakeven:,.2f} (strike {size['strike']:,.2f} {sign} "
+                f"premium {size['premium']:,.2f})")
+        if beyond:
+            text += f" \u00b7 beyond Target 1 of {size['target1']:,.2f}"
+        kv_row("Break-even at expiry", text,
+               tone=_WARNING_COLOUR if beyond else "")
+    if size.get("target_warning"):
+        st.warning(TARGET_LOSS_WARNING)
+
+    parts = []
+    if target.get("available"):
+        parts.append(
+            "For information only, never used for the size above: what the "
+            "option would gain or lose if the stock reached Target 1 "
+            f"({size['target1']:,.2f}) on the same day or later. "
+            + target["assumptions"])
+    if breakeven is not None:
+        parts.append(
+            "Break-even at expiry is the strike "
+            f"{'plus' if call else 'minus'} the premium: where the stock has "
+            "to be on expiry day for the option to be worth what was paid.")
+    if parts:
+        st.caption(" ".join(parts))
