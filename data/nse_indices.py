@@ -75,14 +75,20 @@ def _base_from_url(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
-def _create_nse_session() -> tuple[requests.Session, str]:
+def _create_nse_session(
+    timeout: int = _TIMEOUT, attempts: int = 3,
+) -> tuple[requests.Session, str]:
     """Authenticated NSE session plus the API base URL it resolved.
 
     NSE requires a session cookie from the homepage before API calls work,
     and the homepage may redirect to a different host (``.com`` → ``.in``).
     The final URL after redirects names the host the cookies belong to, so
-    that host serves the API calls and the Referer. Retries up to 2 times
-    if the initial request times out.
+    that host serves the API calls and the Referer.
+
+    The defaults (30s, up to 2 retries) serve the watchlist refresh, which
+    is an explicit user action. Interactive callers on the dashboard's load
+    path pass a short ``timeout`` and ``attempts=1`` — a page must degrade,
+    not stall.
     """
     session = requests.Session()
     session.headers.update({
@@ -93,14 +99,14 @@ def _create_nse_session() -> tuple[requests.Session, str]:
         "Referer": _NSE_HOME_URL,
     })
     base_url = _base_from_url(_NSE_HOME_URL)
-    for attempt in range(3):
+    for attempt in range(attempts):
         try:
-            resp = session.get(_NSE_HOME_URL, timeout=_TIMEOUT)
+            resp = session.get(_NSE_HOME_URL, timeout=timeout)
             base_url = _base_from_url(resp.url)
             session.headers["Referer"] = base_url + "/"
             return session, base_url
         except requests.exceptions.Timeout:
-            if attempt < 2:
+            if attempt < attempts - 1:
                 time.sleep(1)
                 continue
             raise

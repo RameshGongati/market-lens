@@ -41,6 +41,77 @@ def test_fetch_all_indices_preserves_display_order(monkeypatch):
     assert [row["name"] for row in snapshots] == list(market_indices.INDEX_TICKERS)
 
 
+class _FakeNseResponse:
+    def __init__(self, payload, raise_http=False, raise_json=False):
+        self._payload = payload
+        self._raise_http = raise_http
+        self._raise_json = raise_json
+
+    def raise_for_status(self):
+        if self._raise_http:
+            raise RuntimeError("HTTP 403")
+
+    def json(self):
+        if self._raise_json:
+            raise ValueError("Expecting value: line 1 column 1")
+        return self._payload
+
+
+class _FakeNseSession:
+    def __init__(self, response=None, raise_on_get=None):
+        self._response = response
+        self._raise = raise_on_get
+
+    def get(self, url, timeout=None):
+        if self._raise is not None:
+            raise self._raise
+        return self._response
+
+
+def _patch_nse_session(monkeypatch, **kwargs):
+    from data import nse_indices
+
+    session = _FakeNseSession(**kwargs)
+    monkeypatch.setattr(
+        nse_indices, "_create_nse_session",
+        lambda timeout=30, attempts=3: (session, "https://www.nseindia.in"))
+
+
+def test_nse_index_quotes_keyed_by_wanted_names(monkeypatch):
+    payload = {"data": [
+        {"index": "NIFTY 50", "last": 25078.65, "variation": -196.2,
+         "percentChange": -0.78},
+        {"index": "NIFTY INDIA FPI 150", "last": 1577.05, "variation": -10.55,
+         "percentChange": -0.66},
+        {"index": "NIFTY SOME OTHER INDEX", "last": 1.0, "variation": 0.0,
+         "percentChange": 0.0},
+    ]}
+    _patch_nse_session(monkeypatch, response=_FakeNseResponse(payload))
+
+    quotes = market_indices.fetch_nse_index_quotes()
+
+    assert quotes["NIFTY 50"]["last"] == 25078.65
+    assert quotes["NIFTY INDIA FPI 150"]["percentChange"] == -0.66
+    assert "NIFTY SOME OTHER INDEX" not in quotes
+
+
+def test_nse_index_quotes_return_empty_on_http_error(monkeypatch):
+    _patch_nse_session(monkeypatch,
+                       response=_FakeNseResponse({}, raise_http=True))
+    assert market_indices.fetch_nse_index_quotes() == {}
+
+
+def test_nse_index_quotes_return_empty_on_timeout(monkeypatch):
+    _patch_nse_session(monkeypatch, raise_on_get=TimeoutError("timed out"))
+    assert market_indices.fetch_nse_index_quotes() == {}
+
+
+def test_nse_index_quotes_return_empty_on_non_json(monkeypatch):
+    _patch_nse_session(monkeypatch,
+                       response=_FakeNseResponse({}, raise_json=True))
+    assert market_indices.fetch_nse_index_quotes() == {}
+
+
 def test_nse_quote_supplies_current_value_when_history_is_unavailable(monkeypatch):
     monkeypatch.setattr(
         market_indices,

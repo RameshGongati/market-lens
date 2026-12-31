@@ -12,7 +12,7 @@ A separate **Chart Pattern Scanner** sits alongside the GTF engine — triangles
 - **Storage:** SQLite (`~/.market-lens/market_lens.db`, 7 tables) for watchlists, analysis results, alerts, notes, the last-scan snapshot and the pattern-scan cache; JSON (`~/.market-lens/user_preferences.json`) for preferences
 - **Alerts:** Telegram Bot API, config in `config/alert_config.json` (gitignored — holds the bot token)
 - **Export:** openpyxl (Excel), reportlab (PDF)
-- **Tests:** pytest (627 tests across 32 files)
+- **Tests:** pytest (631 tests across 32 files)
 - **Dependency note:** `jugaad-data` is installed in the venv but MISSING from `requirements.txt` — a fresh `pip install -r requirements.txt` breaks the Jugaad source. Research-only deps (matplotlib, mplfinance, python-docx) live in `requirements-research.txt` and are NOT needed to run the app
 
 ## Repo Structure
@@ -81,7 +81,11 @@ data/
                                 #   BANKEX), fetched concurrently. Yahoo history for sparkline/
                                 #   20-EMA where covered; live NSE all-indices quote overlays the
                                 #   headline level, so no-Yahoo indices degrade to quote-only
-                                #   (ema20=None), never a fake EMA. Market bias = NIFTY vs 20-EMA.
+                                #   (ema20=None), never a fake EMA. The live NSE quotes come from
+                                #   /api/allIndices via the app's own host-resolving session
+                                #   (data.nse_indices) with an 8s single-attempt budget — NOT
+                                #   jugaad's NSELive, whose hardcoded Host header broke on the
+                                #   .com->.in move. Market bias = NIFTY vs 20-EMA.
                                 #   NOTE: Yahoo's ^NSMIDCP IS "NIFTY NEXT 50" despite the name —
                                 #   do not "fix" that mapping to a midcap index
   global_cues.py                # Pre-open global cues for the dashboard card: fetch (never
@@ -193,7 +197,7 @@ utils/
   logger.py                     # File + console logging
 watchlist/manager.py            # Business-rule layer over DB (limits, uniqueness)
 watchlist/models.py             # Watchlist & Stock dataclasses
-tests/                          # 32 test files, 627 tests
+tests/                          # 32 test files, 631 tests
 ```
 
 ## Running Locally

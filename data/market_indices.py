@@ -154,12 +154,30 @@ def fetch_index_snapshot(name: str, ticker: str) -> IndexSnapshot:
         return _empty(name, ticker)
 
 
-def fetch_nse_index_quotes() -> dict[str, dict]:
-    """Current NSE levels for the option-enabled index underlyings."""
-    try:
-        from jugaad_data.nse import NSELive
+# Budget for the live NSE index quotes: this call sits on the dashboard's
+# first load, so each request gets a short timeout and a single attempt —
+# the tiles degrade to Yahoo values rather than stall the page.
+_NSE_QUOTE_TIMEOUT = 8
 
-        rows = NSELive().all_indices().get("data", [])
+
+def fetch_nse_index_quotes() -> dict[str, dict]:
+    """Current NSE levels for the option-enabled index underlyings.
+
+    Fetched through the app's own host-resolving NSE session
+    (``data.nse_indices``), not jugaad's NSELive: NSELive hardcodes a
+    ``Host: www.nseindia.com`` header that survives the 301 to
+    ``www.nseindia.in``, so its calls return a non-JSON edge page
+    (REFINEMENT_PLAN issue #12). Returns ``{}`` on any failure, never raises.
+    """
+    try:
+        from data.nse_indices import _create_nse_session
+
+        session, base_url = _create_nse_session(
+            timeout=_NSE_QUOTE_TIMEOUT, attempts=1)
+        resp = session.get(base_url + "/api/allIndices",
+                           timeout=_NSE_QUOTE_TIMEOUT)
+        resp.raise_for_status()
+        rows = resp.json().get("data", [])
         wanted = set(INDEX_NSE_NAMES.values())
         return {
             str(row.get("index")): dict(row)
