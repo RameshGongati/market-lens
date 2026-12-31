@@ -33,11 +33,12 @@ from __future__ import annotations
 
 import html
 import re
+from datetime import date
 
 import streamlit as st
 
 from alerts.zone_alert_checker import check_zone_alerts
-from config.alert_settings import load_alert_config
+from config.alert_settings import clear_old_zone_alerts, load_alert_config
 from storage.database import get_unread_alerts
 from ui.components.panels import (
     bias_pill,
@@ -148,7 +149,7 @@ def render_alerts_page() -> None:
         if _newest:
             st.caption(f"Most recent Telegram alert: {_fmt_stamp(_newest)}")
     with right:
-        b1, b2 = st.columns(2)
+        b1, b2, b3 = st.columns(3)
         with b1:
             # A rerun is all that is needed: load_alert_config() reads the
             # file on every call and the monitor writes to it the moment it
@@ -164,10 +165,21 @@ def render_alerts_page() -> None:
                          use_container_width=True, key="al_refresh"):
                 st.rerun()
         with b2:
+            # Gotcha 30: the button only RECORDS the request; the confirm
+            # dialog and the deletion run in the page body below, where the
+            # feed is read AFTER them — so the list reflects the result in
+            # the same run, with no st.rerun() to wipe sort/search state
+            # (Gotcha 29).
+            if st.button("Clear past alerts", icon=":material/delete_sweep:",
+                         use_container_width=True, key="al_clear"):
+                st.session_state["al_clear_confirm"] = True
+        with b3:
             if st.button("Back to Dashboard", icon=":material/arrow_back:",
                          use_container_width=True, key="al_back"):
                 st.session_state.active_page = "dashboard"
                 st.rerun()
+
+    _render_clear_history_flow()
 
     cfg = _safe_config()
     matches = zone_alert_matches()
@@ -201,6 +213,49 @@ def render_alerts_page() -> None:
     spacer(12)
     with st.container(border=True):
         _render_feed(matches, sent)
+
+
+def _render_clear_history_flow() -> None:
+    """Confirm-and-delete flow for past zone alert records.
+
+    Runs BEFORE the page reads the config for its stats and feed, so a
+    confirmed deletion is visible in the same run — no st.rerun(), which
+    would discard the sort/search widget state below (Gotcha 29). The
+    confirm box lives in an st.empty() created at page-body level (full
+    width, Gotcha 30) so it can be cleared within the run once answered.
+    Deletion touches only zone alert records from before today: today's
+    cooldown memory and all Gap-Up signal state survive.
+    """
+    confirm_slot = st.empty()
+    if st.session_state.get("al_clear_confirm"):
+        cooldown = (_safe_config().get("conditions") or {}).get("cooldown", "")
+        msg = ("Permanently delete zone alert records from before today? "
+               "Today's alerts and all Gap-Up signal state are kept.")
+        if cooldown == "once_per_zone":
+            msg += (" Note: the cooldown is set to once per zone, so a zone "
+                    "whose record is deleted can alert again.")
+        with confirm_slot.container():
+            with st.container(border=True):
+                st.warning(msg)
+                cc = st.columns([1.2, 1, 2.8])
+                yes = cc[0].button("Confirm delete", key="al_clear_yes",
+                                   type="primary")
+                no = cc[1].button("Cancel", key="al_clear_no")
+        if yes or no:
+            st.session_state["al_clear_confirm"] = False
+            confirm_slot.empty()
+        if yes:
+            try:
+                st.session_state["al_clear_result"] = clear_old_zone_alerts(
+                    date.today())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Alert history clean-up failed: %s", exc)
+                st.error(f"Could not clear past alerts: {exc}")
+
+    result = st.session_state.pop("al_clear_result", None)
+    if result is not None:
+        st.success(f"Removed {result} past zone alert record(s). Today's "
+                   "alerts and Gap-Up signal state were kept.")
 
 
 def _safe_config() -> dict:

@@ -13,7 +13,9 @@ monitor, so the two rules below are load-bearing:
 import copy
 import json
 import os
+import re
 import time
+from datetime import date, datetime
 from typing import Any
 
 from utils.logger import get_logger
@@ -80,6 +82,95 @@ def load_alert_config() -> dict[str, Any]:
         "in-memory defaults for this call; the file on disk is untouched.",
         _READ_ATTEMPTS, last_exc)
     return copy.deepcopy(_DEFAULTS)
+
+
+# ----------------------------------------------------------- history clean-up
+# Zone alert records older than this are deleted by the monitor's automatic
+# tidy-up (at start and once per day). Gap-Up state is never touched.
+ZONE_ALERT_RETENTION_DAYS = 10
+
+_ZONE_KEY_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# Everything gap_alerts writes into alert_history starts with one of these.
+_GAP_PREFIXES = ("gapscan_", "gapsig_", "gaptouch_")
+
+
+def _zone_record_date(key: str, value: Any) -> date | None:
+    """The record date of a zone alert history entry, or None.
+
+    None means "not recognisably a zone alert record" — gap state, or any
+    key this code does not understand — and such entries are never pruned.
+    Zone keys are SYMBOL_PROXIMAL_DATE (cooldown once_per_zone_per_day;
+    the embedded date is the record date — the same local-date basis
+    alert_monitor._check_cooldown builds the key with, so "today" always
+    means the same day in both places) or SYMBOL_PROXIMAL (once per zone;
+    the record date comes from the stored ISO timestamp). The proximal
+    segment must parse as a float — that is what separates a zone key from
+    anything else, since NSE symbols never parse as numbers.
+    """
+    key = str(key)
+    if key.startswith(_GAP_PREFIXES):
+        return None
+    parts = key.split("_")
+    if len(parts) >= 3 and _ZONE_KEY_DATE.match(parts[-1]):
+        try:
+            float(parts[-2])
+            return date.fromisoformat(parts[-1])
+        except ValueError:
+            return None
+    if len(parts) >= 2:
+        try:
+            float(parts[-1])
+            return datetime.fromisoformat(str(value)).date()
+        except ValueError:
+            return None
+    return None
+
+
+def prune_zone_alert_history(
+    history: dict[str, Any], cutoff: date,
+) -> tuple[dict[str, Any], int]:
+    """A copy of *history* without zone alert records dated before *cutoff*.
+
+    Pure: the input is not modified. Returns (pruned_history, removed_count).
+    Entries dated exactly *cutoff* are KEPT — a cutoff of today keeps today's
+    cooldown memory intact, so the monitor cannot re-send today's alerts.
+    """
+    kept: dict[str, Any] = {}
+    removed = 0
+    for key, value in history.items():
+        record_date = _zone_record_date(key, value)
+        if record_date is not None and record_date < cutoff:
+            removed += 1
+            continue
+        kept[key] = value
+    return kept, removed
+
+
+def clear_old_zone_alerts(cutoff: date) -> int:
+    """Delete zone alert records older than *cutoff* from the file on disk.
+
+    Returns how many were removed; 0 means the file was not rewritten.
+    The doomed keys are decided from one read, then the file is RE-read and
+    only those keys are deleted from the fresh copy before saving — so a
+    concurrent writer's additions between read and save survive, the same
+    merge discipline the monitor uses.
+    """
+    history = load_alert_config().get("alert_history") or {}
+    doomed = [key for key, value in history.items()
+              if (d := _zone_record_date(key, value)) is not None and d < cutoff]
+    if not doomed:
+        return 0
+    cfg = load_alert_config()
+    fresh = dict(cfg.get("alert_history") or {})
+    removed = 0
+    for key in doomed:
+        if key in fresh:
+            del fresh[key]
+            removed += 1
+    if removed:
+        cfg["alert_history"] = fresh
+        save_alert_config(cfg)
+    return removed
 
 
 def save_alert_config(cfg: dict[str, Any]) -> None:

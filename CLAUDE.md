@@ -12,7 +12,7 @@ A separate **Chart Pattern Scanner** sits alongside the GTF engine — triangles
 - **Storage:** SQLite (`~/.market-lens/market_lens.db`, 7 tables) for watchlists, analysis results, alerts, notes, the last-scan snapshot and the pattern-scan cache; JSON (`~/.market-lens/user_preferences.json`) for preferences
 - **Alerts:** Telegram Bot API, config in `config/alert_config.json` (gitignored — holds the bot token)
 - **Export:** openpyxl (Excel), reportlab (PDF)
-- **Tests:** pytest (646 tests across 34 files)
+- **Tests:** pytest (650 tests across 34 files)
 - **Dependency note:** `jugaad-data` is installed in the venv but MISSING from `requirements.txt` — a fresh `pip install -r requirements.txt` breaks the Jugaad source. Research-only deps (matplotlib, mplfinance, python-docx) live in `requirements-research.txt` and are NOT needed to run the app
 
 ## Repo Structure
@@ -71,14 +71,19 @@ alert_monitor.py                # Standalone background monitor (runs outside St
                                 #   exits SILENTLY when the lock is held; persists only what
                                 #   it owns (history/guards/registry) by re-read + merge —
                                 #   never writes back its cycle-start config snapshot; warns
-                                #   at start when _NSE_HOLIDAYS lacks the current year
+                                #   at start when _NSE_HOLIDAYS lacks the current year; tidies
+                                #   zone alert history daily (ZONE_ALERT_RETENTION_DAYS = 10)
 config/
   trading_config.py             # Two-axis model: trading types, strategies, enhancers, timeframes
   preferences.py                # JSON persistence with legacy migration; restored at launch (Gotcha 14)
   alert_settings.py             # Load/save for the Telegram alert config. Saves are ATOMIC
                                 #   (tmp + replace); a failed read retries briefly then returns
                                 #   in-memory defaults WITHOUT touching the file (the old reset-
-                                #   to-defaults path erased the bot token and disabled alerts)
+                                #   to-defaults path erased the bot token and disabled alerts).
+                                #   Also owns the alert-history clean-up: prune_zone_alert_history
+                                #   (pure) + clear_old_zone_alerts (re-read, delete by key, save)
+                                #   touch ONLY recognisable zone records — never gap state or
+                                #   unknown keys
   credentials.py                # Fernet-encrypted broker credentials (~/.market-lens/credentials.json;
                                 #   key sits beside the ciphertext — obfuscation, not protection)
   settings.py                   # App constants, data sources, limits
@@ -162,7 +167,12 @@ ui/
                                 #   scan-setup overlay applied OUTSIDE the cache
   pages/analysis_results.py     # Scan results: cards, filters, ranked table, View links;
                                 #   executes the scan and saves the latest_analysis_snapshot
-  pages/alerts_page.py          # Zone-proximity matches + Telegram alert history
+  pages/alerts_page.py          # Zone-proximity matches + Telegram alert history.
+                                #   "Clear past alerts" (confirm step) permanently deletes zone
+                                #   alert records from before today via clear_old_zone_alerts;
+                                #   today's cooldown keys and all gap state always survive. With
+                                #   cooldown "once per zone" a deleted record lets that zone
+                                #   alert again (the confirm text says so when active)
   pages/reports_page.py         # F&O results monitor (earnings calendar, timing filters)
   pages/settings.py             # Status strip, dashboard-content panel (5 persisted
                                 #   visibility toggles), chart/alert/appearance panels,
@@ -212,7 +222,7 @@ utils/
   logger.py                     # File + console logging
 watchlist/manager.py            # Business-rule layer over DB (limits, uniqueness)
 watchlist/models.py             # Watchlist & Stock dataclasses
-tests/                          # 34 test files, 646 tests
+tests/                          # 34 test files, 650 tests
 ```
 
 ## Running Locally

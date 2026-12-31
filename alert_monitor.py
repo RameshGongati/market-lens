@@ -19,7 +19,10 @@ from analysis.demand_supply import DemandSupplyAnalysis
 from alerts import gap_alerts
 from alerts.telegram import format_zone_alert, send_to_all_recipients
 from alerts.zone_alert_checker import AlertMatch
-from config.alert_settings import load_alert_config, save_alert_config
+from config.alert_settings import (
+    ZONE_ALERT_RETENTION_DAYS, clear_old_zone_alerts, load_alert_config,
+    save_alert_config,
+)
 from data.manager import DataSourceManager, fetch_for_trading_type
 from utils.helpers import get_nse_batch_stocks, load_predefined_watchlists
 from utils.market_hours import (
@@ -29,6 +32,30 @@ from watchlist.manager import get_all_watchlists, get_stocks
 
 _CHECK_INTERVAL_SEC = 300  # 5 minutes
 _shutdown = False
+_last_tidy: date | None = None
+
+
+def _tidy_alert_history() -> None:
+    """Prune zone alert records past retention — at most once per day.
+
+    Called from both the market-hours loop and the wait loop, because a
+    monitor can sit in either for days; the date guard makes every call
+    after the first each day free. Gap state is never touched (the prune
+    only recognises zone alert records).
+    """
+    global _last_tidy
+    today = date.today()
+    if _last_tidy == today:
+        return
+    _last_tidy = today
+    try:
+        cutoff = today - timedelta(days=ZONE_ALERT_RETENTION_DAYS)
+        removed = clear_old_zone_alerts(cutoff)
+        if removed:
+            _log(f"Alert history tidy-up: removed {removed} zone alert "
+                 f"record(s) older than {ZONE_ALERT_RETENTION_DAYS} days.")
+    except Exception as exc:  # noqa: BLE001 — tidy-up must never stop alerts
+        _log(f"Alert history tidy-up failed: {exc}")
 
 
 def _handle_shutdown(signum, frame):
@@ -312,6 +339,7 @@ def _wait_for_market_open() -> None:
         now = get_current_ist_time()
         if is_market_open(now):
             return
+        _tidy_alert_history()
         try:
             _gap_eod_pass()
         except Exception as exc:  # noqa: BLE001
@@ -392,8 +420,10 @@ def main() -> None:
         return
 
     _log("Config loaded. Monitoring started.")
+    _tidy_alert_history()
 
     while not _shutdown:
+        _tidy_alert_history()
         now = get_current_ist_time()
         if not is_market_open(now):
             _wait_for_market_open()
