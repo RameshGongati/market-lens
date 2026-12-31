@@ -83,7 +83,7 @@ Listed in recommended implementation order within each phase. See `requirements.
 18. **M67** — Bull/bear trap detection
 
 ### Phase 6: Risk & Trade Management
-19. **M31** — Position sizing
+19. **M31** — Position sizing. **DONE for bought stock options (2026-12-31)**; shares still to do
 20. **M32/M33** — R:R enforcement + stop discipline
 21. **M72/M73** — Structural trailing stop
 22. **M74** — Hit-to-hit stops
@@ -372,6 +372,48 @@ Known differences, all by design:
 - **An alert can say "No trade plan".** Alerts fire for the nearest zone on
   either side, including zones against the trend.
 
+## Options Position Size (DONE — 2026-12-31, #32 M31, bought stock options only)
+
+How many lots of ONE bought call or put fit inside the user's own loss limit.
+
+- **Settings.** Settings > Position Sizing: "Trading money" (no default, empty
+  means not set) and "Risk per trade (%)" (default 2, allowed 0.25 to 10),
+  with the rupee limit shown. Saved in the preferences file and nowhere else:
+  never logged, exported or put in a Telegram message (tested).
+- **Rule** (`analysis/position_size.py`, pure). Limit = money x risk %. Cost
+  per lot = premium x lot size. Lots = floor(limit / cost per lot). The whole
+  premium counts as the loss. Zero lots is an answer ("0 lots: too big for
+  your limit"). A missing input is "no size" with the reason, never an
+  estimate.
+- **Premium.** The ask when there is one, otherwise the last traded price,
+  labelled as that.
+- **Lot size** (`data/nse_lot_sizes.py`). NSE's market-lots file,
+  `nsearchives.<host>/content/fo/fo_mktlots.csv`, through the app's own
+  session; one column per expiry month. Verified 2026-12-31 against the F&O
+  bhavcopy's per-contract lot size: December INFY 400, VEDL 1150; January
+  INFY 500, VEDL 1975; RELIANCE 500 and M&M 200 in both. NSE replaced the
+  file on the night of the December expiry. Cached on disk for one day.
+- **Estimated loss at the stop loss.** Black-Scholes at the plan's entry and
+  at its stop loss, the strike's own IV unchanged, today's days to expiry,
+  interest rate 6.5% and no dividend (named constants). Information only.
+- **Where.** Chart page, Trade Plan tab, under the plan, behind a "Load
+  options" button (nothing is fetched on page load). Demand plan = call,
+  supply plan = put. Default strike nearest the stock price; default expiry
+  the nearest at least 10 days away. The quick panel's "Position Size" row
+  shows the lots once calculated.
+- **Seen on 2026-12-31 with test money of 5,00,000 at 2%:** the at-the-money
+  January option cost more than the 10,000 limit for both stocks tried (M&M
+  19,150 a lot, UPL 17,818), so the default contract sized to 0 lots and one
+  lot fitted only further out of the money.
+- **Dashboard ranking, same change.** Best Long, Best Short and Top
+  Opportunities tied at ODD 7.0 for dozens of stocks and listed them
+  alphabetically. After Action and ODD they now sort by Target 1 not blocked,
+  then distance from price to entry as a percentage (0 once reached), then
+  symbol. Top Opportunities' empty "Entry Zone" and "R:R" columns became
+  "Entry" and "RR (Min)", filled from the plan.
+- **Not built:** sizing for shares, selling options, multi-leg positions,
+  choosing the best strike, order placement, index options.
+
 ## Pagination Bar Kept Losing the Page Size (FIXED — 2026-12-31)
 
 Found while paging the 224-row F&O scan: choosing "Rows per page: 100" and
@@ -393,7 +435,7 @@ the old code.
 | # | Item | Status |
 |---|------|--------|
 | 1 | Trade plan on every zone | **DONE** (2026-12-31), see above |
-| 2 | Position sizing from a fixed rupee risk | PENDING. The plan already gives risk per share. Roadmap #32 M31 |
+| 2 | Position sizing from a fixed rupee risk | **DONE for bought stock options** (2026-12-31), see "Options Position Size" below. Roadmap #32 M31. Sizing for shares is still pending |
 | 3 | Trade journal | PENDING. The page is routed but is a placeholder awaiting requirements |
 | 4 | IV rank or percentile per stock | PENDING. No IV history is stored, so daily collection has to start first |
 | 5 | Open-interest view: OI change, put-call ratio, highest-OI strikes | PENDING. The live chain fetch returns OI and volume per strike; nothing aggregates it or keeps the previous day |

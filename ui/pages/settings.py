@@ -21,6 +21,14 @@ from datetime import datetime
 
 import streamlit as st
 
+from analysis.position_size import (
+    RISK_PCT_DEFAULT,
+    RISK_PCT_MAX,
+    RISK_PCT_MIN,
+    clean_money,
+    clean_risk_pct,
+    risk_limit,
+)
 from alerts.monitor_control import is_running, monitor_pid, start_monitor, stop_monitor
 from alerts.telegram import format_test_message, send_to_all_recipients
 from config.alert_settings import (
@@ -55,6 +63,7 @@ from ui.components.panels import (
     spacer,
 )
 from utils.export import exports_dir
+from utils.helpers import format_inr
 from utils.system_info import clear_caches, format_bytes, storage_stats
 
 # The two sources that actually return data. The other four in
@@ -78,6 +87,8 @@ def render_settings() -> None:
     _render_preferences_panel(prefs)
     spacer(14)
     _render_dashboard_settings(prefs)
+    spacer(14)
+    _render_position_sizing(prefs)
     spacer(14)
 
     col_chart, col_alerts, col_look = st.columns(3)
@@ -434,6 +445,88 @@ def _render_dashboard_settings(prefs: dict) -> None:
                 "Dashboard content preferences saved.",
             )
             st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Position sizing
+# ---------------------------------------------------------------------------
+
+def _save_position_sizing() -> None:
+    """``on_change`` of both inputs: save what the two widgets hold now.
+
+    A callback rather than ``save; st.rerun()``: it runs before the script,
+    so no run is cut short and no widget further down the page loses its
+    state (Gotcha 29). An emptied money box is saved as None, "not set".
+
+    The amounts are written to the preferences file and nowhere else: they
+    are not logged and the saved message does not repeat them.
+    """
+    save_preferences({
+        "trading_money": clean_money(st.session_state.get("set_trading_money")),
+        "risk_per_trade_pct": clean_risk_pct(
+            st.session_state.get("set_risk_per_trade")),
+    })
+    st.session_state["settings_flash"] = (
+        "success", "Position sizing settings saved.")
+
+
+def position_limit_text(money: object, risk_pct: object) -> str:
+    """The rupee limit the two settings produce, in words.
+
+    ``Rs. 5,00,000 x 2% = Rs. 10,000`` reads "Most one trade may lose:
+    ₹10,000 (2% of ₹5,00,000)". Without money it says nothing is sized.
+    """
+    limit = risk_limit(money, risk_pct)
+    if limit is None:
+        return ("Trading money is not set, so no position size is "
+                "calculated anywhere in the app.")
+    decimals = 0 if float(limit).is_integer() else 2
+    return (f"Most one trade may lose: {format_inr(limit, decimals)} "
+            f"({clean_risk_pct(risk_pct):g}% of "
+            f"{format_inr(clean_money(money))}).")
+
+
+def _render_position_sizing(prefs: dict) -> None:
+    """Trading money and risk per trade, the two inputs of position sizing."""
+    with st.container(border=True):
+        panel_head(
+            "Position Sizing",
+            "How much one trade may lose. Used on the chart page's Trade Plan tab",
+            icon="shield",
+            tone="info",
+        )
+        money = clean_money(prefs.get("trading_money"))
+        risk = clean_risk_pct(prefs.get("risk_per_trade_pct", RISK_PCT_DEFAULT))
+        money_col, risk_col, limit_col = st.columns([2, 2, 3])
+        with money_col:
+            st.number_input(
+                "Trading money (₹)", min_value=0.0, value=money, step=10000.0,
+                format="%.0f", placeholder="Not set",
+                key="set_trading_money", on_change=_save_position_sizing,
+                help="The money you trade options with. Leave it empty and "
+                     "no position size is calculated. There is no default.",
+            )
+        with risk_col:
+            st.number_input(
+                "Risk per trade (%)", min_value=RISK_PCT_MIN,
+                max_value=RISK_PCT_MAX, value=risk, step=0.25, format="%.2f",
+                key="set_risk_per_trade", on_change=_save_position_sizing,
+                help=f"The share of your trading money one trade may lose: "
+                     f"{RISK_PCT_MIN:g} to {RISK_PCT_MAX:g}.",
+            )
+        with limit_col:
+            st.markdown(
+                "<div style='padding-top:28px;font-size:0.92rem;font-weight:600;"
+                f"color:#26313F;'>{html.escape(position_limit_text(money, risk))}"
+                "</div>",
+                unsafe_allow_html=True,
+            )
+        st.caption(
+            "For a bought option the whole premium counts as the loss. These "
+            "two values stay on this machine: they are saved only in your "
+            "preferences file and are never logged, exported or sent in a "
+            "Telegram message."
+        )
 
 
 # ---------------------------------------------------------------------------

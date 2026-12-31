@@ -410,7 +410,26 @@ gaps are listed under *Chart Pattern Scanner* in `REFINEMENT_PLAN.md`.
 
 ### #32 M31 — Position Sizing
 
-`qty = fixed_risk / risk_per_share`. User input for risk-per-trade amount.
+**Bought stock options: DONE (2026-12-31, `feature/simplify-app`, not yet
+committed).** Shares: TODO.
+
+Original rule: `qty = fixed_risk / risk_per_share`. User input for
+risk-per-trade amount.
+
+What is built (`analysis/position_size.py`, pure):
+
+- Settings > Position Sizing holds "Trading money" (no default) and "Risk per
+  trade (%)" (default 2, 0.25 to 10). Limit = money x risk %.
+- For a bought option the WHOLE premium is the loss:
+  `lots = floor(limit / (premium x lot size))`. Zero lots is a valid answer.
+- Premium is the ask, else the last traded price (labelled). Lot size is
+  NSE's figure for the chosen expiry's month (`data/nse_lot_sizes.py`).
+- The loss at the plan's stop loss is estimated with Black-Scholes and shown
+  for information only; it never changes the size.
+- Shown on the chart page's Trade Plan tab behind a "Load options" button.
+
+Not built: sizing for shares (the original formula above), selling options,
+multi-leg positions, choosing the best strike, order placement.
 
 ### #33 M32/M33 — R:R + Stop Discipline
 

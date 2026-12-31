@@ -39,6 +39,36 @@ def format_currency(amount: float | None, currency: str = "₹") -> str:
     return f"{currency}{f:,.2f}"
 
 
+def format_inr(amount: float | None, decimals: int = 0, currency: str = "₹") -> str:
+    """Format rupees with INDIAN digit grouping: 500000 -> "₹5,00,000".
+
+    The last three digits form one group and every two digits before them
+    another (lakh, crore), which is how amounts of money are read in India.
+    ``format_currency`` keeps the thousands grouping used for prices.
+
+    Returns ``"—"`` for ``None``, ``NaN`` and infinite values.
+    """
+    if amount is None:
+        return "—"
+    try:
+        value = float(amount)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(value):
+        return "—"
+    whole, _, fraction = f"{abs(value):.{decimals}f}".partition(".")
+    head, tail = whole[:-3], whole[-3:]
+    groups = []
+    while len(head) > 2:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    if head:
+        groups.insert(0, head)
+    grouped = ",".join([*groups, tail])
+    sign = "-" if value < 0 else ""
+    return f"{sign}{currency}{grouped}{'.' + fraction if fraction else ''}"
+
+
 def format_price(price: float, currency: str = "₹") -> str:
     """Alias for format_currency — kept for backward compatibility."""
     return format_currency(price, currency)

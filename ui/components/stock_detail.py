@@ -41,6 +41,7 @@ from storage.database import (
     get_notes,
     save_note,
 )
+from ui.components.option_sizing import position_size_row, render_option_sizing
 from ui.components.panels import bias_pill, kv_row, section_title
 from ui.components.tradingview_chart import get_tradingview_url, render_tradingview_chart
 from ui.pages.market_overview import indices_cached
@@ -317,8 +318,12 @@ def render_stock_detail(
         )
     _fill_header_title(title_slot, symbol, exchange, analysis_type, chart_result)
 
+    # Each Trade Plan panel leaves an empty "Position Size" row. The size is
+    # worked out further down, in the Trade Plan tab, so the rows are filled
+    # after it: both panels then show this run's size, not the previous one.
     with tabs[1]:
-        _render_overview_tab(symbol, chart_result, chart_df, analysis_type)
+        size_slots = [(False, _render_overview_tab(
+            symbol, chart_result, chart_df, analysis_type))]
 
     with tabs[2]:
         _render_metrics(chart_result, analysis_type)
@@ -345,7 +350,9 @@ def render_stock_detail(
         _render_confluence_tab(chart_result)
 
     with tabs[5]:
-        _render_trade_plan(chart_result, full=True)
+        size_slots.append((True, _render_trade_plan(chart_result, full=True)))
+        option_size = render_option_sizing(symbol, chart_result)
+    _fill_position_size(size_slots, option_size)
 
     with tabs[6]:
         if stock_id is not None:
@@ -837,11 +844,27 @@ def _render_setup_rail(result: dict[str, Any], df: "pd.DataFrame | None") -> Non
                if best else "\u2014")
 
 
-def _render_trade_plan(result: dict[str, Any], full: bool = False) -> None:
+def _fill_position_size(slots: list[tuple[bool, Any]],
+                        size: dict[str, Any] | None) -> None:
+    """Write the "Position Size" row of every Trade Plan panel drawn this run.
+
+    *slots* pairs each panel's empty row with whether it is the full panel.
+    A panel without a plan has no row (its slot is None).
+    """
+    for full, slot in slots:
+        if slot is not None:
+            with slot:
+                kv_row("Position Size", position_size_row(size, full))
+
+
+def _render_trade_plan(result: dict[str, Any], full: bool = False) -> Any:
     """Trade Plan panel: the levels from ``analysis.trade_plan``, or why not.
 
     Shows the same plan object the chart draws. Without a plan it prints
     "No Trade" and the reason instead of blank or estimated prices.
+
+    Returns the empty "Position Size" row for ``_fill_position_size`` to
+    write, or None when there is no plan and so no such row.
     """
     plan = plan_of(result)
     with st.container(border=True):
@@ -850,7 +873,7 @@ def _render_trade_plan(result: dict[str, Any], full: bool = False) -> None:
         if not plan["ok"]:
             kv_row("Plan", "No Trade", tone=_CHART_DOWN_COLOR)
             st.caption(plan["reason"])
-            return
+            return None
         kv_row("Zone", f"{plan['category'].title()} {plan['zone_type']} "
                        f"(ODD {_fmt_zone_score(plan['odd_score'])})")
         kv_row("Entry Type", plan["entry_type"])
@@ -861,7 +884,8 @@ def _render_trade_plan(result: dict[str, Any], full: bool = False) -> None:
         kv_row("Risk : Reward", f"1:{TARGET1_R} and 1:{TARGET2_R}")
         kv_row("Room", room_text(plan),
                tone=_AVOID_FLAG_COLOR if plan["target1_blocked"] else "")
-        kv_row("Position Size", pending="p6")
+        # Filled once the options section has run (see _fill_position_size).
+        size_slot = st.empty()
         if plan["target1_blocked"]:
             st.warning("The opposing zone sits before Target 1.")
         if plan["entry_reached"]:
@@ -875,18 +899,22 @@ def _render_trade_plan(result: dict[str, Any], full: bool = False) -> None:
                 f"{plan['risk']:,.2f} per share. Calculated levels, not a "
                 "buy/sell recommendation."
             )
+    return size_slot
 
 
 def _render_overview_tab(
     symbol: str, result: dict[str, Any], df: "pd.DataFrame | None",
     analysis_type: str,
-) -> None:
-    """Setup summary, trade plan and key levels, without the chart."""
+) -> Any:
+    """Setup summary, trade plan and key levels, without the chart.
+
+    Returns the Quick Trade Plan's empty "Position Size" row (or None).
+    """
     a, b, c = st.columns(3)
     with a:
         _render_setup_rail(result, df)
     with b:
-        _render_trade_plan(result)
+        size_slot = _render_trade_plan(result)
     with c:
         with st.container(border=True):
             section_title("Key Levels")
@@ -897,6 +925,7 @@ def _render_overview_tab(
             kv_row("Support 2", f"{nd['distal']:,.2f}" if nd else "\u2014")
             kv_row("Resistance 1", f"{ns['proximal']:,.2f}" if ns else "\u2014")
             kv_row("Resistance 2", f"{ns['distal']:,.2f}" if ns else "\u2014")
+    return size_slot
 
 
 def _render_zones_tab(result: dict[str, Any]) -> None:

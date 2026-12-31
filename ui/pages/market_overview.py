@@ -20,10 +20,18 @@ explicit rather than omitted or faked.
 from __future__ import annotations
 
 import html
+import math
 
 import streamlit as st
 
-from analysis.trade_plan import TARGET1_R, plan_of, setup_row
+from analysis.trade_plan import (
+    ROOM_NONE_NOTE,
+    TARGET1_R,
+    plan_of,
+    room_short,
+    room_text,
+    setup_row,
+)
 from data import market_heatmap as mh
 from data.market_indices import INDEX_TICKERS, fetch_all_indices, fetch_index_snapshot, market_bias
 from config.preferences import load_preferences
@@ -159,14 +167,27 @@ def _setup_rows(results: dict[str, dict]) -> list[dict]:
     zone the results table, the exports and the chart page describe, so no
     panel on this page can name a different side for a stock than they do.
 
-    Order: stocks with an Action (BUY / SELL) before WAIT, then ODD score
-    high to low, then symbol, so equal scores always list the same way.
+    Order, each step breaking the ties of the one before:
+
+    1. Stocks with an Action (BUY / SELL) before WAIT.
+    2. ODD score, high to low. Most of a scan ties here: the score tops out
+       at 7.0 and dozens of stocks reach it.
+    3. Target 1 not blocked before blocked: a plan whose opposing zone sits
+       before its first target has less room than its 1:2 suggests.
+    4. Nearest to its entry first (``_entry_distance_pct``): a setup price is
+       about to reach is more useful today than one 15% away.
+    5. Symbol, so two stocks equal on everything still list the same way.
+
+    Steps 3 and 4 read the trade plan. A stock without one (every WAIT row)
+    sorts as not blocked and infinitely far, which leaves WAIT rows ordered
+    by ODD score and then symbol.
     """
     rows: list[dict] = []
     for sym, res in results.items():
         setup = setup_row(res)
         if setup["zone"] is None:
             continue
+        plan = plan_of(res)
         rows.append({
             "symbol": sym,
             "bias": setup["bias"],
@@ -175,19 +196,43 @@ def _setup_rows(results: dict[str, dict]) -> list[dict]:
             "odd": setup["odd"],
             "action": setup["action"],
             "tradeable": setup["tradeable"],
+            "plan": plan,
+            "target1_blocked": bool(plan["ok"] and plan["target1_blocked"]),
+            "entry_distance_pct": _entry_distance_pct(plan, res.get("current_price")),
             "reason": str(res.get("summary", ""))[:60],
         })
-    rows.sort(key=lambda r: (r["action"] == "WAIT", -r["odd"], r["symbol"]))
+    rows.sort(key=lambda r: (r["action"] == "WAIT", -r["odd"],
+                             r["target1_blocked"], r["entry_distance_pct"],
+                             r["symbol"]))
     return rows
+
+
+def _entry_distance_pct(plan: dict, price: object) -> float:
+    """How far price is from the plan's entry, as a percentage of price.
+
+    0 when the entry has already been reached. Infinite when there is no
+    plan or no usable price, so such a stock sorts after every stock that
+    has a distance.
+    """
+    try:
+        current = float(price)
+    except (TypeError, ValueError):
+        return math.inf
+    if not plan["ok"] or not math.isfinite(current) or current <= 0:
+        return math.inf
+    if plan["entry_reached"]:
+        return 0.0
+    return abs(current - plan["entry"]) / current * 100.0
 
 
 def _best_by_bias(results: dict[str, dict], bias: str, limit: int = 3) -> list[str]:
     """Top symbols for Best Long (``"bullish"``) or Best Short (``"bearish"``).
 
-    Only stocks whose Action is BUY (long) or SELL (short) qualify, ranked by
-    ODD score. A WAIT stock is never listed: its zone is against the trend,
-    and naming it "best long" beside a WAIT badge would contradict itself.
-    An empty list means none qualified.
+    Only stocks whose Action is BUY (long) or SELL (short) qualify, in the
+    order ``_setup_rows`` gives them: ODD score, then Target 1 not blocked,
+    then nearest to the entry. A WAIT stock is never listed: its zone is
+    against the trend, and naming it "best long" beside a WAIT badge would
+    contradict itself. An empty list means none qualified.
     """
     action = "BUY" if bias == "bullish" else "SELL"
     return [r["symbol"] for r in _setup_rows(results) if r["action"] == action][:limit]
@@ -690,17 +735,22 @@ def render_market_overview() -> None:
 def _render_opportunity_table(rows: list[dict]) -> None:
     """The Top Opportunities table.
 
-    HTF Trend, ITF Trend, Entry Zone and R:R are columns in the design that
-    have no data behind them yet (Phases 3 and 2). They are rendered with
-    their headers and an em dash so the layout is final and the missing
-    inputs are visible, rather than silently dropped.
+    Entry and RR (Min) come from the stock's trade plan and mean what the
+    same two columns mean in the results table: the entry price, and the
+    room to the nearest opposing zone in multiples of risk. A stock without
+    a plan shows a dash that gives the reason on hover.
+
+    HTF Trend and ITF Trend are columns in the design that have no data
+    behind them yet (Phase 3). They are rendered with their headers and an
+    em dash so the layout is final and the missing inputs are visible,
+    rather than silently dropped.
     """
     header = (
         "<tr>" + "".join(
             f"<th style='text-align:left;padding:4px 6px;font-size:0.7rem;"
             f"color:#6B6B63;border-bottom:1px solid #E7E7E1;'>{h}</th>"
             for h in ["#", "Symbol", "Bias", "Zone", "Freshness", "ODD",
-                      "HTF Trend", "ITF Trend", "Entry Zone", "R:R",
+                      "HTF Trend", "ITF Trend", "Entry", "RR (Min)",
                       "Action", "Reason"]
         ) + "</tr>"
     )
@@ -716,7 +766,7 @@ def _render_opportunity_table(rows: list[dict]) -> None:
             html.escape(r["zone"]),
             bias_pill(r["freshness"], "info" if r["freshness"] == "Fresh" else "muted"),
             f"<b>{r['odd']:.1f}</b>",
-            dash, dash, dash, dash,
+            dash, dash, *_opportunity_plan_cells(r["plan"]),
             bias_pill(r["action"], act_tone),
             f"<span style='color:#6B6B63;'>{html.escape(r['reason'])}</span>",
         ]
@@ -730,6 +780,30 @@ def _render_opportunity_table(rows: list[dict]) -> None:
         f"border-collapse:collapse;'>{header}{body}</table></div>",
         unsafe_allow_html=True,
     )
+
+
+def _opportunity_plan_cells(plan: dict) -> list[str]:
+    """The Entry and RR (Min) cells of one Top Opportunities row.
+
+    The same two values as the results table's columns of those names. RR
+    (Min) turns amber when the opposing zone sits before Target 1, and its
+    hover text spells the room out.
+    """
+    if not plan["ok"]:
+        reason = html.escape(plan["reason"], quote=True)
+        dash = f"<span title='{reason}' style='color:#A8A8A0;'>&mdash;</span>"
+        return [dash, dash]
+    title = html.escape(room_text(plan), quote=True)
+    if plan["target1_blocked"]:
+        title += ". The opposing zone is before Target 1"
+    if plan["room_r"] is None:
+        title += ". " + html.escape(ROOM_NONE_NOTE, quote=True)
+    colour = "#B4791A" if plan["target1_blocked"] else "#26313F"
+    return [
+        f"<b>{plan['entry']:,.2f}</b>",
+        f"<span title='{title}' style='white-space:nowrap;font-weight:600;"
+        f"color:{colour};'>{room_short(plan)}</span>",
+    ]
 
 
 def _render_selected_stock(results: dict[str, dict]) -> None:

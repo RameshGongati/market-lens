@@ -69,6 +69,13 @@ _DEFAULTS: dict[str, Any] = {
     "dashboard_show_all_nse_movers": False,
     # Pre-open global cues card (one small Yahoo batch, cached 5 minutes).
     "dashboard_show_global_cues": True,
+    # Position sizing (Settings > Position Sizing). Trading money has NO
+    # default: None means "not set" and nothing is sized until the user
+    # enters it. Both values are private to this machine. They live only in
+    # this file and on the Settings and Trade Plan screens: never log them,
+    # export them or put them in a Telegram message.
+    "trading_money": None,
+    "risk_per_trade_pct": 2.0,
 }
 
 

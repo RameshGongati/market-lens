@@ -12,7 +12,7 @@ A separate **Chart Pattern Scanner** sits alongside the GTF engine — triangles
 - **Storage:** SQLite (`~/.market-lens/market_lens.db`, 7 tables) for watchlists, analysis results, alerts, notes, the last-scan snapshot and the pattern-scan cache; JSON (`~/.market-lens/user_preferences.json`) for preferences
 - **Alerts:** Telegram Bot API, config in `config/alert_config.json` (gitignored — holds the bot token)
 - **Export:** openpyxl (Excel), reportlab (PDF)
-- **Tests:** pytest (720 tests across 36 files)
+- **Tests:** pytest (770 tests across 37 files)
 - **Dependency note:** `jugaad-data` is installed in the venv but MISSING from `requirements.txt` — a fresh `pip install -r requirements.txt` breaks the Jugaad source. Research-only deps (matplotlib, mplfinance, python-docx) live in `requirements-research.txt` and are NOT needed to run the app
 
 ## Repo Structure
@@ -31,6 +31,12 @@ analysis/
                                 #   summary describes (the plan's zone, else the highest score).
                                 #   Room with nothing ahead reads "No strong zone ahead" /
                                 #   "None strong" (ROOM_NONE_NOTE says why), never "Clear"
+  position_size.py              # M31, bought stock OPTIONS only. Pure, no logging. Lots =
+                                #   floor(money x risk % / (premium x lot size)); the WHOLE premium
+                                #   is the loss. Zero lots is an answer; a missing input (money,
+                                #   plan, lot size, price) is "no size" + reason, never an
+                                #   estimate. Black-Scholes loss at the stop loss is information
+                                #   only (assumptions are named constants). See Gotcha 37
   short_term.py                 # Legacy single-axis module; only _compute_rsi still used (chart RSI subplot)
   long_term.py, intraday.py     # Legacy single-axis modules — no importers, kept pending review
   zone_engine/                  # Core GTF engine (all zone detection lives here)
@@ -84,7 +90,9 @@ alert_monitor.py                # Standalone background monitor (runs outside St
                                 #   zone alert history daily (ZONE_ALERT_RETENTION_DAYS = 10)
 config/
   trading_config.py             # Two-axis model: trading types, strategies, enhancers, timeframes
-  preferences.py                # JSON persistence with legacy migration; restored at launch (Gotcha 14)
+  preferences.py                # JSON persistence with legacy migration; restored at launch (Gotcha 14).
+                                #   Holds trading_money (None = not set, no default) and
+                                #   risk_per_trade_pct: private, never logged/exported/sent
   alert_settings.py             # Load/save for the Telegram alert config. Saves are ATOMIC
                                 #   (tmp + replace); a failed read retries briefly then returns
                                 #   in-memory defaults WITHOUT touching the file (the old reset-
@@ -132,6 +140,12 @@ data/
                                 #   (<80% of saved count = failed) stops a truncated response
                                 #   wiping the universe. The NSE host is resolved from the
                                 #   homepage's final URL (.com 301s to .in)
+  nse_lot_sizes.py              # NSE's official F&O market lots (nsearchives .../content/fo/
+                                #   fo_mktlots.csv) through the app's own session: lot size per
+                                #   symbol PER EXPIRY MONTH. Explicit fetch only; disk cache for
+                                #   one IST calendar day (~/.market-lens/lot_sizes, redirectable
+                                #   for tests). A blank month or unknown symbol is None, never
+                                #   filled from another month
   nse_options.py                # Live NSE option chain via the app's own host-resolving session
                                 #   (data.nse_indices, NOT jugaad's broken NSELive) — EXPLICIT
                                 #   fetch only, 20s thread budget / 8s per request, IV==0 treated
@@ -157,7 +171,14 @@ ui/
   components/stock_detail.py    # Chart page: 7 tabs + Setup Summary / Trade Plan rail. Trade-plan
                                 #   lines have a toggle and are never drawn on a ?sig=gapup chart.
                                 #   The header badge is filled AFTER the chart panel, from the
-                                #   interval's own result, so it agrees with the Trade Plan panel
+                                #   interval's own result, so it agrees with the Trade Plan panel.
+                                #   Each Trade Plan panel leaves an EMPTY "Position Size" row that
+                                #   is filled after the Trade Plan tab has sized the option
+  components/option_sizing.py   # Options Position Size section under the plan on the Trade Plan
+                                #   tab: "Load options" button (the only fetch), expiry/strike
+                                #   pickers, the size and its notes. Picks and the loaded chain
+                                #   live in the plain session value optsize_state (Gotcha 29),
+                                #   dropped when another stock is opened
   components/stock_card.py      # build_detail_url() deep-link builder (live).
                                 #   render_stock_card grid is UNREACHABLE — see Gotcha 22
   components/sidebar.py         # Two-axis control panel, market status, watchlist picker,
@@ -172,7 +193,9 @@ ui/
                                 #   NOT a page — see Gotcha 22
   pages/market_overview.py      # Dashboard landing page (global cues card, option-index
                                 #   overview, scan overview, heatmap widget, movers, top
-                                #   opportunities, quick tools).
+                                #   opportunities, quick tools). Best Long / Best Short / Top
+                                #   Opportunities rank by Action, ODD, Target 1 not blocked,
+                                #   nearness to the entry (% of price), then symbol.
                                 #   Five panels are preference-gated (Settings > Dashboard
                                 #   Content); disabled panels fetch NOTHING (movers build no
                                 #   quote universe, a hidden cues card makes no Yahoo batch), and
@@ -193,7 +216,8 @@ ui/
                                 #   alert again (the confirm text says so when active)
   pages/reports_page.py         # F&O results monitor (earnings calendar, timing filters)
   pages/settings.py             # Status strip, dashboard-content panel (5 persisted
-                                #   visibility toggles), chart/alert/appearance panels,
+                                #   visibility toggles), Position Sizing panel (trading money,
+                                #   risk per trade, the rupee limit), chart/alert/appearance panels,
                                 #   Telegram setup, monitor control, data management
   pages/pattern_scanner.py      # Pattern scan setup (family, type, scope, filters)
   pages/pattern_results.py      # Pattern results table + scan execution
@@ -231,7 +255,8 @@ research_engine/
 storage/database.py             # SQLite CRUD (7 tables, incl. pattern_scans and the
                                 #   single-row latest_analysis_snapshot)
 utils/
-  helpers.py                    # Currency formatting, stock list loading, company names
+  helpers.py                    # Currency formatting (format_inr = Indian grouping, for money
+                                #   amounts), stock list loading, company names
   export.py                     # Excel + PDF export. Zone columns come from setup_row. PDF only:
                                 #   the rupee sign is written "Rs." (Helvetica has no glyph) and
                                 #   every outside string goes through _pdf_markup before it is
@@ -243,7 +268,7 @@ utils/
   logger.py                     # File + console logging
 watchlist/manager.py            # Business-rule layer over DB (limits, uniqueness)
 watchlist/models.py             # Watchlist & Stock dataclasses
-tests/                          # 36 test files, 720 tests (+ pdf_reader.py, a stdlib
+tests/                          # 37 test files, 770 tests (+ pdf_reader.py, a stdlib
                                 #   PDF text reader the export tests share)
 ```
 
@@ -338,7 +363,7 @@ A market/sector heatmap dashboard: 20 index/sector groups (`data/market_heatmap.
 
 ## Next Pending Rules
 
-Phase 1 is complete. In Phase 2, M1 (entry/stop loss/targets) and M7 (ATR buffer) are done in `analysis/trade_plan.py`; M29's Type 2/3 entry mechanics and M50 remain.
+Phase 1 is complete. In Phase 2, M1 (entry/stop loss/targets) and M7 (ATR buffer) are done in `analysis/trade_plan.py`; M29's Type 2/3 entry mechanics and M50 remain. In Phase 6, M31 position sizing is done for BOUGHT STOCK OPTIONS only (`analysis/position_size.py`); sizing for shares, selling options and multi-leg positions are not built.
 
 See `docs/requirements.md` for the cross-checked GTF roadmap (Phases 1-8) and `docs/REFINEMENT_PLAN.md` for the prioritized implementation plan.
 
@@ -417,6 +442,8 @@ After completing any task from `docs/requirements.md`, update both `docs/require
 35. **"F&O universe" and "F&O Stocks" are different things on the Reports page.** The first is the `Only F&O` toggle; the second is a predefined watchlist that happens to hold the same 208 symbols. With the toggle off the page falls back to the sidebar watchlist and labels it with that watchlist's own name, so a user whose watchlist is already `F&O Stocks` sees 208 either way and the toggle looks broken. It is not — check which label is showing before debugging. Related: the earnings cache is valid for one CALENDAR DAY, so the first visit each morning legitimately shows an empty table and a prompt to refresh.
 
 36. **A trade plan belongs to the bars it came from.** `build_trade_plan` reads the zones, `current_price` and `atr14` off one analysis result, so call `attach_trade_plan` AFTER the live price is written to that result. Two surfaces can differ without a bug: the scan loads 1y of daily bars and the chart 5y, so the chart may see an older zone (3 of 50 large caps had different levels). `timeframe_text` prints the history for that reason. One zone per stock: the scan table (with its sort, Status/Strength filters and the sidebar screener's score/strength/proximity test), the exports and the chart page's header badge and Setup rail all take their zone from `trade_plan.setup_row`, which is the plan's zone when there is a plan and the highest-scoring zone only when there is none. Never pick `max(zones, key=odd_score)` on a new surface. The dashboard (Best Long / Best Short, Top Opportunities, breadth, the selected-stock card) and the heatmap tile label (`data.market_heatmap.setup_label`, the only copy) read it too. Best Long lists only BUY stocks and Best Short only SELL, so a WAIT stock is never a "best" anything. Only `_zone_state_counts` (near demand / near supply / waiting) is separate on purpose: it counts zones near price, a different question. Alerts fire for zones the plan is not about: always pass the plan through `plan_for_zone`, or a supply alert carries a demand entry. Yahoo prices are 32-bit; compare them to the paisa.
+
+37. **An option's lot size belongs to its expiry MONTH, and the trading money belongs to this machine.** Lot sizes are not in the option chain. They come only from NSE's market-lots file (`data/nse_lot_sizes.py`), which has one column per month because a revision rolls in by expiry: on 2026-12-28 INFY was 400 a lot for the December expiry and 500 for January. Always ask `lot_size_for(table, symbol, expiry)` with the chosen expiry; a blank cell means the stock has no contract that month and is returned as None, never copied from a neighbour. No lot size, no trading money, no trade plan or no usable price each give "no size" with a reason. Zero lots ("too big for your limit") is a real answer and is not one of those. The size is worked out on the Trade Plan tab only and returned to the page: never attach it to an analysis result, because that dict is what the exports, the saved scan and the Telegram alert are built from, and `tests/test_position_size.py` fails if an outward-facing module so much as names the setting. `analysis/position_size.py` and `ui/components/option_sizing.py` do not log at all.
 
 ## Critical Instruction
 

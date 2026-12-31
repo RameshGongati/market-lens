@@ -703,7 +703,7 @@ def test_top_opportunities_lists_actions_first_then_wait():
         assert (row["zone"], row["odd"], row["action"], row["freshness"]) == (
             same["zone"], same["odd"], same["action"], same["freshness"])
 
-    # Equal scores list by symbol, so the order never depends on scan order.
+    # Stocks equal on everything list by symbol, never by scan order.
     twins = {name: attach_trade_plan(
         _result(510.0, [_zone("demand", 500.0, 490.0)]), "Daily", "1y")
         for name in ("ZZZ", "MMM", "AAB")}
@@ -824,3 +824,121 @@ def test_results_page_exports_under_the_right_watchlist_and_strategy(
     text = pdf_text(pdf)
     assert "Watchlist: F&O Stocks" in text
     assert "Primary Strategy: Demand/Supply Zones" in text
+
+
+# ------------------------------------------------- ranking inside a tie
+# Most of a real scan ties at ODD 7.0, so what breaks the tie decides the
+# dashboard. Every long below is a BUY scoring 7.0 on the SAME demand zone
+# 500-490 with ATR 12:
+#   buffer 1.2 -> entry 501.2, stop loss 488.8, risk 12.4
+#   target 1 = 501.2 + 2 x 12.4 = 526.0
+# Only the price and the zone in the way differ.
+def _long(price: float, supply=(), **zone) -> dict:
+    return attach_trade_plan(
+        _result(price, [_zone("demand", 500.0, 490.0, **zone)], list(supply)),
+        "Daily", "1y")
+
+
+def _short(price: float) -> dict:
+    # Trend DOWN, supply 540-560: entry 540 - 1.2 = 538.8.
+    return attach_trade_plan(
+        _result(price, [], [_zone("supply", 540.0, 560.0)], trend="DOWN"),
+        "Daily", "1y")
+
+
+def _tied_scan() -> dict:
+    # A supply zone at 520 sits before target 1 (526): target 1 is blocked.
+    in_the_way = [_zone("supply", 520.0, 530.0, is_tradeable=False)]
+    return {
+        # symbol: price                       distance from the 501.2 entry
+        "ABLK": _long(502.0, in_the_way),   # 0.8 / 502 = 0.16%, but BLOCKED
+        "ZFAR": _long(600.0),               # 98.8 / 600 = 16.47%
+        "NEAS": _long(510.0),               # 8.8 / 510 = 1.73%  (twin of NEAR)
+        "QHIT": _long(501.0),               # at or below 501.2: reached -> 0%
+        "NEAR": _long(510.0),               # 8.8 / 510 = 1.73%
+        # One notch lower on ODD: behind every 7.0 however close it is.
+        "ALOW": _long(501.0, odd_score=6.5),
+        "SFAR": _short(500.0),              # 38.8 / 500 = 7.76%
+        "SNEA": _short(530.0),              # 8.8 / 530 = 1.66%
+        "WAIT": _no_plan_result(),
+    }
+
+
+def test_entry_distance_is_a_percentage_of_price():
+    scan = _tied_scan()
+    rows = {r["symbol"]: r for r in overview._setup_rows(scan)}
+    assert rows["QHIT"]["entry_distance_pct"] == 0.0
+    assert scan["QHIT"]["trade_plan"]["entry_reached"] is True
+    assert rows["NEAR"]["entry_distance_pct"] == pytest.approx(8.8 / 510 * 100)
+    assert rows["ZFAR"]["entry_distance_pct"] == pytest.approx(98.8 / 600 * 100)
+    assert rows["SNEA"]["entry_distance_pct"] == pytest.approx(8.8 / 530 * 100)
+    assert rows["ABLK"]["target1_blocked"] is True
+    assert rows["NEAR"]["target1_blocked"] is False
+    # No plan: not blocked, and further than any stock that has a distance.
+    assert rows["WAIT"]["target1_blocked"] is False
+    assert rows["WAIT"]["entry_distance_pct"] == float("inf")
+    assert overview._entry_distance_pct(scan["NEAR"]["trade_plan"], None) == float("inf")
+
+
+def test_ties_rank_by_room_then_nearness_then_symbol():
+    scan = _tied_scan()
+    # 7.0s first: target 1 clear before blocked, then nearest the entry,
+    # then symbol (NEAR before its twin NEAS). ABLK is alphabetically first
+    # and nearest of all, and still last of the 7.0s. ALOW (6.5) follows.
+    assert overview._best_by_bias(scan, "bullish", limit=99) == [
+        "QHIT", "NEAR", "NEAS", "ZFAR", "ABLK", "ALOW"]
+    assert overview._best_by_bias(scan, "bullish") == ["QHIT", "NEAR", "NEAS"]
+    assert overview._best_by_bias(scan, "bearish") == ["SNEA", "SFAR"]
+
+    # Top Opportunities mixes both sides by the same rule, then WAIT:
+    #   0% QHIT, 1.66% SNEA, 1.73% NEAR, 1.73% NEAS, 7.76% SFAR, 16.47% ZFAR,
+    #   blocked ABLK, then 6.5 ALOW, then WAIT.
+    rows = overview._top_opportunities(scan)
+    assert [r["symbol"] for r in rows] == [
+        "QHIT", "SNEA", "NEAR", "NEAS", "SFAR", "ZFAR", "ABLK", "ALOW", "WAIT"]
+    assert [r["action"] for r in rows][-1] == "WAIT"
+
+    # The order does not depend on the order the scan produced them in.
+    backwards = dict(reversed(list(scan.items())))
+    assert [r["symbol"] for r in overview._top_opportunities(backwards)] == [
+        r["symbol"] for r in rows]
+
+
+def test_top_opportunities_shows_entry_and_room_from_the_plan(monkeypatch):
+    import types
+
+    drawn: list[str] = []
+    monkeypatch.setattr(overview, "st", types.SimpleNamespace(
+        markdown=lambda text, **kwargs: drawn.append(text)))
+    scan = _tied_scan()
+    overview._render_opportunity_table(overview._top_opportunities(scan))
+    table = drawn[0]
+
+    # The two columns are named as in the results table.
+    assert ">Entry<" in table and ">RR (Min)<" in table
+    assert "Entry Zone" not in table and ">R:R<" not in table
+
+    cells = overview._opportunity_plan_cells
+    # NEAR: entry 501.20, nothing strong ahead.
+    entry, room = cells(scan["NEAR"]["trade_plan"])
+    assert entry == "<b>501.20</b>"
+    assert ">None strong<" in room and "No strong zone ahead" in room
+    # ABLK: room = (520 - 501.2) / 12.4 = 1.516 -> 1.51 (the plan rounds
+    # room DOWN, never up), flagged amber.
+    entry, room = cells(scan["ABLK"]["trade_plan"])
+    assert ">1.51:1<" in room and "#B4791A" in room
+    assert "The opposing zone is before Target 1" in room
+    # SNEA: the short's entry.
+    assert cells(scan["SNEA"]["trade_plan"])[0] == "<b>538.80</b>"
+    # WAIT: a dash in both, with the reason on hover.
+    entry, room = cells(scan["WAIT"]["trade_plan"])
+    assert entry == room and "&mdash;" in entry and "title='" in entry
+
+    # And they are the results table's own values for the same stock.
+    for symbol in ("NEAR", "ABLK", "SNEA"):
+        plan = scan[symbol]["trade_plan"]
+        ours = cells(plan)
+        theirs = _plan_cells(plan)
+        assert f"{plan['entry']:,.2f}" in ours[0] and f"{plan['entry']:,.2f}" in theirs[0]
+        assert room_short(plan) in ours[1] and room_short(plan) in theirs[3]
+    assert "501.20" in table and "538.80" in table and "1.51:1" in table

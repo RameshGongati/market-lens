@@ -31,7 +31,6 @@ from config.preferences import SCAN_PROGRESS_STYLE_OPTIONS, load_preferences
 # supplies the data — see docs/requirements.md.
 PENDING_PHASES: dict[str, str] = {
     "p3": "Phase 3 · multi-timeframe",
-    "p6": "Phase 6 · position sizing",
     "p7": "Phase 7 · sector context",
     "new": "not yet built",
 }
