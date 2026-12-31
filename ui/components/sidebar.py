@@ -421,10 +421,19 @@ def _render_nse_refresh_result() -> None:
     for fail_msg in result.get("failed", []):
         st.error(f"Failed — {fail_msg}")
     if result.get("fno_source") == "fallback":
-        st.warning(
+        skipped = result.get("fno_removals_skipped") or []
+        message = (
             "F&O list came from the OI-spurts FALLBACK feed (official list "
-            "unavailable) — stocks that joined F&O today may be missing."
+            "unavailable). No stocks were removed on this refresh — that "
+            "feed can miss genuine F&O stocks, so removals need the "
+            "official list."
         )
+        if skipped:
+            message += (
+                f" {len(skipped)} saved stock(s) missing from the feed "
+                "were kept."
+            )
+        st.warning(message)
     if result.get("refreshed_at"):
         st.caption(f"Last refresh: {result['refreshed_at']}")
 

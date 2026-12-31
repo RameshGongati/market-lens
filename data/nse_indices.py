@@ -243,6 +243,7 @@ def refresh_all_watchlists() -> dict[str, Any]:
         "changes": {},
         "total_symbols": {},
         "fno_source": None,
+        "fno_removals_skipped": [],
     }
 
     # Load current watchlists to preserve order and descriptions
@@ -302,6 +303,15 @@ def refresh_all_watchlists() -> dict[str, Any]:
                 f"{len(old_fno)} saved — implausible, keeping the saved list"
             )
         else:
+            if fno_source == "fallback" and old_fno:
+                # The OI-spurts feed lists only underlyings with traded OI, so
+                # a stock genuinely in F&O can be absent from it (7 were on
+                # 2026-12-30, their first day). A fallback refresh therefore
+                # only ADDS: saved symbols missing from the feed are kept and
+                # reported, never removed. Removals need the official list.
+                results["fno_removals_skipped"] = sorted(
+                    old_fno - set(fno_symbols))
+                fno_symbols = sorted(old_fno | set(fno_symbols))
             new_fno = set(fno_symbols)
             added = sorted(new_fno - old_fno)
             removed = sorted(old_fno - new_fno)

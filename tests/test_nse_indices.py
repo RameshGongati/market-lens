@@ -262,6 +262,80 @@ def test_changed_list_writes_atomically_and_clears_loader_cache(
     assert "NEWSTOCK" in load_predefined_watchlists()[0]["symbols"]
 
 
+def test_fallback_refresh_is_additive_only(refresh_harness, monkeypatch):
+    """Fallback adds new symbols but never removes saved ones.
+
+    The OI-spurts feed lists only traded-OI underlyings, so a saved stock
+    absent from it is NOT evidence it left F&O.
+    """
+    from utils.helpers import load_predefined_watchlists
+
+    wl_path = refresh_harness
+    # Feed knows one new symbol but is missing two saved ones.
+    feed = [s for s in _SAVED[0]["symbols"] if s not in ("STOCK001", "STOCK002")]
+    _set_fno(monkeypatch, feed + ["NEWSTOCK"], source="fallback")
+
+    result = nse_indices.refresh_all_watchlists()
+
+    assert result["fno_source"] == "fallback"
+    assert result["updated"] == ["F&O Stocks"]
+    assert result["changes"]["F&O Stocks"]["added"] == ["NEWSTOCK"]
+    assert result["changes"]["F&O Stocks"]["removed"] == []
+    assert result["fno_removals_skipped"] == ["STOCK001", "STOCK002"]
+    on_disk = json.loads(wl_path.read_text(encoding="utf-8"))[0]["symbols"]
+    assert "NEWSTOCK" in on_disk
+    assert "STOCK001" in on_disk and "STOCK002" in on_disk
+    load_predefined_watchlists.cache_clear()
+
+
+def test_fallback_subset_counts_as_unchanged(refresh_harness, monkeypatch):
+    wl_path = refresh_harness
+    before = wl_path.read_text(encoding="utf-8")
+    cache_clears = []
+    monkeypatch.setattr(nse_indices, "_invalidate_watchlist_cache",
+                        lambda: cache_clears.append(True))
+    writes = []
+    monkeypatch.setattr(nse_indices, "_write_watchlists",
+                        lambda lists: writes.append(lists))
+    # Feed is a strict subset of the saved list: nothing to add.
+    _set_fno(monkeypatch, _SAVED[0]["symbols"][:90], source="fallback")
+
+    result = nse_indices.refresh_all_watchlists()
+
+    assert result["unchanged"] == ["F&O Stocks"]
+    assert result["updated"] == []
+    assert result["fno_removals_skipped"] == sorted(_SAVED[0]["symbols"][90:])
+    assert writes == [] and cache_clears == []
+    assert wl_path.read_text(encoding="utf-8") == before
+
+
+def test_fallback_with_no_saved_list_is_used_as_is(refresh_harness, monkeypatch):
+    wl_path = refresh_harness
+    wl_path.write_text("[]\n", encoding="utf-8")   # first run: no saved F&O
+    # The real fetchers return sorted symbols (_clean_symbols); mirror that.
+    _set_fno(monkeypatch, ["AAA", "BBB"], source="fallback")
+
+    result = nse_indices.refresh_all_watchlists()
+
+    assert result["updated"] == ["F&O Stocks"]
+    assert result["fno_removals_skipped"] == []
+    on_disk = json.loads(wl_path.read_text(encoding="utf-8"))
+    assert on_disk[0]["symbols"] == ["AAA", "BBB"]
+
+
+def test_official_source_still_removes_departed_symbols(refresh_harness, monkeypatch):
+    wl_path = refresh_harness
+    smaller = _SAVED[0]["symbols"][:90]            # 90 of 100: above the guard
+    _set_fno(monkeypatch, smaller, source="official")
+
+    result = nse_indices.refresh_all_watchlists()
+
+    assert result["updated"] == ["F&O Stocks"]
+    assert result["changes"]["F&O Stocks"]["removed"] == sorted(_SAVED[0]["symbols"][90:])
+    assert result["fno_removals_skipped"] == []
+    assert len(json.loads(wl_path.read_text(encoding="utf-8"))[0]["symbols"]) == 90
+
+
 def test_empty_fno_response_is_a_failure_not_a_wipe(refresh_harness, monkeypatch):
     wl_path = refresh_harness
     before = wl_path.read_text(encoding="utf-8")

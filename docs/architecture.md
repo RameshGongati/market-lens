@@ -318,7 +318,10 @@ with traded OI, so it ran 7 stocks short on 2026-12-30, the day new F&O
 entrants were added. Behind a sidebar button, no caching of its own. The NSE
 session resolves the live host from the homepage's final URL
 (`www.nseindia.com` 301s to `www.nseindia.in` since Dec 2026) and uses it for
-the API calls and the Referer. Safety behaviour: a fetched F&O list below 80%
+the API calls and the Referer. Safety behaviour: a **fallback refresh is
+additive only** — the OI feed can miss genuine F&O stocks, so saved symbols
+absent from it are kept and reported (`fno_removals_skipped`), never removed;
+only the official list removes. A fetched F&O list below 80%
 of the saved count is treated as a failed fetch (the saved list is kept); the
 **git-tracked** JSON is rewritten only when a list actually changed, written
 atomically (temp file + replace); and after a changing write the refresh
