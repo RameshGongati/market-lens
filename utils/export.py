@@ -18,12 +18,21 @@ defensive ``.get()`` access throughout — ``.items()`` is never called on
 anything that could be a list.
 """
 
+import re
 from datetime import datetime
 from html import escape
 from pathlib import Path
 from typing import Any
 
-from analysis.trade_plan import plan_of, room_text, setup_row, timeframe_text
+from analysis.trade_plan import (
+    ROOM_NONE_NOTE,
+    ROOM_NONE_SHORT,
+    plan_of,
+    room_short,
+    room_text,
+    setup_row,
+    timeframe_text,
+)
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -120,6 +129,36 @@ def _normalise_results(
     return normalised
 
 
+def _file_part(name: Any) -> str:
+    """*name* made safe to sit inside a file name.
+
+    A watchlist can be called anything. "/" or "\\" would turn the name into
+    a folder that does not exist and fail the export, so they and the other
+    characters Windows forbids become "_". "F&O Stocks" is left as it is.
+    """
+    return re.sub(r'[\\/:*?"<>|]+', "_", str(name)).strip() or "export"
+
+
+def _pdf_plain(text: Any) -> str:
+    """*text* for a PDF TABLE CELL: the rupee sign written as ``Rs.``.
+
+    The PDF's Helvetica has no rupee glyph and printed a black box in its
+    place. Excel and the screen keep the sign; only the PDF spells it out.
+    """
+    return str(text).replace("₹", "Rs. ")
+
+
+def _pdf_markup(text: Any) -> str:
+    """*text* for PDF PARAGRAPH markup: rupee spelled out and ``& < >`` escaped.
+
+    A Paragraph parses its text as markup, so a raw "&" starts an entity:
+    "M&M" printed as "M&M;" and "F&O" as "F&O;". Everything that comes from
+    outside this module (symbols, watchlist and strategy names, summary text)
+    goes through here before it is put between tags.
+    """
+    return escape(_pdf_plain(text))
+
+
 def _fmt_price(value: Any) -> str:
     """Format a numeric price defensively (``—`` for missing/invalid)."""
     try:
@@ -193,13 +232,15 @@ def _plan_row(result: dict[str, Any]) -> list[Any]:
     if not plan["ok"]:
         return ["—"] * 6 + [timeframe_text(plan), f"No Trade: {plan['reason']}"]
     notes = [room_text(plan)]
+    if plan["room_r"] is None:
+        notes.append(ROOM_NONE_NOTE.rstrip("."))
     if plan["target1_blocked"]:
         notes.append("opposing zone before Target 1")
     if plan["entry_reached"]:
         notes.append("price has already reached the entry")
     return [
         plan["entry"], plan["stop_loss"], plan["target1"], plan["target2"],
-        plan["room_r"] if plan["room_r"] is not None else "Clear",
+        plan["room_r"] if plan["room_r"] is not None else ROOM_NONE_SHORT,
         f"{plan['category'].title()} {plan['zone_type']}",
         timeframe_text(plan), "; ".join(notes),
     ]
@@ -278,7 +319,7 @@ def export_to_excel(
 
     export_dir = get_export_dir()
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = export_dir / f"market_lens_{watchlist_name}_{ts}.xlsx"
+    filename = export_dir / f"market_lens_{_file_part(watchlist_name)}_{ts}.xlsx"
 
     wb = openpyxl.Workbook()
 
@@ -390,12 +431,24 @@ def export_to_excel(
 # PDF export
 # ---------------------------------------------------------------------------
 
+# The PDF summary table. Eleven columns have to fit the 439pt between the A4
+# margins, so the header, font size and cell padding are fixed together here
+# (tests/test_export.py measures them at worst-case values). Action, Zone, ODD
+# and Strength are the results table's own values (see _setup_cells); Zone
+# Status and Confirmation do not fit and are on each stock's "Setup" line.
+_PDF_SUMMARY_HEADER = ["Symbol", "Action", "Zone", "ODD", "Strength",
+                       "Price (Rs.)", "Change %",
+                       "Entry", "Stop Loss", "Target 1", "RR (Min)"]
+_PDF_SUMMARY_FONT_SIZE = 7
+_PDF_SUMMARY_PADDING = 2.5
+
+
 def _pdf_plan_cells(result: dict[str, Any]) -> list[str]:
     """Entry, Stop Loss, Target 1 and RR (Min) for the PDF summary table."""
     plan = plan_of(result)
     if not plan["ok"]:
         return ["—"] * 4
-    room = "Clear" if plan["room_r"] is None else f"{plan['room_r']:.2f}:1"
+    room = room_short(plan)
     return [f"{plan['entry']:,.2f}", f"{plan['stop_loss']:,.2f}",
             f"{plan['target1']:,.2f}",
             f"{room} (!)" if plan["target1_blocked"] else room]
@@ -407,6 +460,8 @@ def _pdf_plan_line(result: dict[str, Any]) -> str:
     if not plan["ok"]:
         return f"Trade plan: No Trade. {escape(plan['reason'])}"
     warning = " Opposing zone is before Target 1." if plan["target1_blocked"] else ""
+    if plan["room_r"] is None:
+        warning += " " + escape(ROOM_NONE_NOTE)
     return (
         f"Trade plan, {escape(timeframe_text(plan))}: "
         f"Entry {plan['entry']:,.2f} | Stop loss {plan['stop_loss']:,.2f} | "
@@ -467,8 +522,8 @@ def export_to_pdf(
 
     export_dir = get_export_dir()
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    suffix = f"_{symbol_filter}" if symbol_filter else ""
-    filename = export_dir / f"market_lens_{watchlist_name}{suffix}_{ts}.pdf"
+    suffix = f"_{_file_part(symbol_filter)}" if symbol_filter else ""
+    filename = export_dir / f"market_lens_{_file_part(watchlist_name)}{suffix}_{ts}.pdf"
 
     doc = SimpleDocTemplate(str(filename), pagesize=A4)
     styles = getSampleStyleSheet()
@@ -477,15 +532,16 @@ def export_to_pdf(
     # Header — watchlist, date, trading type, primary strategy, enhancers.
     title_style = ParagraphStyle("title", parent=styles["Title"], fontSize=18, spaceAfter=6)
     story.append(Paragraph("Market Lens Analysis Report", title_style))
-    enhancer_label = ", ".join(enhancers) if enhancers else "None"
+    # Names from outside go through _pdf_markup: see its docstring.
+    enhancer_label = _pdf_markup(", ".join(enhancers) if enhancers else "None")
     story.append(Paragraph(
-        f"Watchlist: <b>{watchlist_name}</b> &nbsp;|&nbsp; "
+        f"Watchlist: <b>{_pdf_markup(watchlist_name)}</b> &nbsp;|&nbsp; "
         f"Generated: {datetime.now().strftime('%d %b %Y %H:%M')}",
         styles["Normal"],
     ))
     story.append(Paragraph(
-        f"Trading Type: <b>{trading_type or '—'}</b> &nbsp;|&nbsp; "
-        f"Primary Strategy: <b>{primary or '—'}</b> &nbsp;|&nbsp; "
+        f"Trading Type: <b>{_pdf_markup(trading_type or '—')}</b> &nbsp;|&nbsp; "
+        f"Primary Strategy: <b>{_pdf_markup(primary or '—')}</b> &nbsp;|&nbsp; "
         f"Enhancers: <b>{enhancer_label}</b>",
         styles["Normal"],
     ))
@@ -502,12 +558,7 @@ def export_to_pdf(
     # Summary table
     if not symbol_filter:
         story.append(Paragraph("Summary", styles["Heading2"]))
-        # Action, Zone, ODD and Strength are the results table's own values
-        # (see _setup_cells). Zone Status and Confirmation do not fit across
-        # the page; they are on each stock's "Setup" line below.
-        table_data = [["Symbol", "Action", "Zone", "ODD", "Strength",
-                       "Price (₹)", "Change %",
-                       "Entry", "Stop Loss", "Target 1", "RR (Min)"]]
+        table_data = [list(_PDF_SUMMARY_HEADER)]
         for sym, r in filter_results.items():
             action, zone_side, _status, odd, zone_strength, _conf = _setup_cells(r)
             try:
@@ -520,7 +571,7 @@ def export_to_pdf(
                 zone_side,
                 f"{odd:g}" if isinstance(odd, float) else odd,
                 zone_strength,
-                _fmt_price(r.get("current_price")),
+                _pdf_plain(_fmt_price(r.get("current_price"))),
                 chg_str,
                 *_pdf_plan_cells(r),
             ])
@@ -531,10 +582,9 @@ def export_to_pdf(
             ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
             ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8f9fa")]),
-            # Eleven columns have to fit the 439pt inside the A4 margins.
-            ("FONTSIZE", (0, 0), (-1, -1), 7),
-            ("LEFTPADDING", (0, 0), (-1, -1), 3),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+            ("FONTSIZE", (0, 0), (-1, -1), _PDF_SUMMARY_FONT_SIZE),
+            ("LEFTPADDING", (0, 0), (-1, -1), _PDF_SUMMARY_PADDING),
+            ("RIGHTPADDING", (0, 0), (-1, -1), _PDF_SUMMARY_PADDING),
             ("TOPPADDING", (0, 0), (-1, -1), 4),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
         ]))
@@ -554,20 +604,22 @@ def export_to_pdf(
         if is_trend_following_result(r):
             signal = str(r.get("signal", "HOLD"))
             story.append(Paragraph(
-                f'<font color="{color_hex}"><b>{sym}</b></font> — {signal} | '
-                f'Trend: {r.get("trend", "—")} | {strength}',
+                f'<font color="{color_hex}"><b>{_pdf_markup(sym)}</b></font> — '
+                f'{_pdf_markup(signal)} | '
+                f'Trend: {_pdf_markup(r.get("trend", "—"))} | {_pdf_markup(strength)}',
                 styles["Heading3"],
             ))
             story.append(Paragraph(
-                f"Price: {_fmt_price(r.get('current_price'))} &nbsp; "
-                f"SMA 50: {_fmt_price(r.get('sma_fast_now'))} &nbsp; "
-                f"SMA 200: {_fmt_price(r.get('sma_slow_now'))}",
+                f"Price: {_pdf_markup(_fmt_price(r.get('current_price')))} &nbsp; "
+                f"SMA 50: {_pdf_markup(_fmt_price(r.get('sma_fast_now')))} &nbsp; "
+                f"SMA 200: {_pdf_markup(_fmt_price(r.get('sma_slow_now')))}",
                 styles["Normal"],
             ))
-            story.append(Paragraph(_last_cross_text(r), styles["Normal"]))
+            story.append(Paragraph(_pdf_markup(_last_cross_text(r)), styles["Normal"]))
         else:
             story.append(Paragraph(
-                f'<font color="{action_hex}"><b>{sym}</b></font> — {action}',
+                f'<font color="{action_hex}"><b>{_pdf_markup(sym)}</b></font> — '
+                f'{_pdf_markup(action)}',
                 styles["Heading3"],
             ))
             try:
@@ -575,7 +627,8 @@ def export_to_pdf(
             except (TypeError, ValueError):
                 chg_str = "—"
             story.append(Paragraph(
-                f"Price: {_fmt_price(r.get('current_price'))} &nbsp; Change: {chg_str}",
+                f"Price: {_pdf_markup(_fmt_price(r.get('current_price')))} &nbsp; "
+                f"Change: {chg_str}",
                 styles["Normal"],
             ))
             story.append(Paragraph(_pdf_setup_line(r), styles["Normal"]))
@@ -613,7 +666,7 @@ def export_to_pdf(
             story.append(Spacer(1, 2 * mm))
             for line in str(recommendation).split("\n"):
                 if line.strip():
-                    story.append(Paragraph(line.strip(), styles["Normal"]))
+                    story.append(Paragraph(_pdf_markup(line.strip()), styles["Normal"]))
         story.append(Spacer(1, 4 * mm))
         story.append(HRFlowable(width="100%", thickness=0.5, color=colors.lightgrey))
         story.append(Spacer(1, 3 * mm))

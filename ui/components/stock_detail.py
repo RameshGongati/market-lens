@@ -13,13 +13,14 @@ import streamlit.components.v1 as st_components
 
 from analysis.demand_supply import DemandSupplyAnalysis
 from analysis.trade_plan import (
+    ROOM_NONE_NOTE,
     TARGET1_R,
     TARGET2_R,
     attach_trade_plan,
     no_plan,
     plan_of,
-    setup_row,
     room_text,
+    setup_row,
     timeframe_text,
 )
 from analysis.trend_following import TrendFollowingAnalysis
@@ -865,6 +866,8 @@ def _render_trade_plan(result: dict[str, Any], full: bool = False) -> None:
             st.warning("The opposing zone sits before Target 1.")
         if plan["entry_reached"]:
             st.info("Price has already reached the entry.")
+        if plan["room_r"] is None:
+            st.caption(ROOM_NONE_NOTE)
         if full:
             st.caption(
                 f"Entry and stop loss sit {plan['buffer']:,.2f} outside the zone "

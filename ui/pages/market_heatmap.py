@@ -65,19 +65,9 @@ def _overlay_stock_setups(
         item = dict(row)
         res = results.get(str(item["symbol"]), {})
         item["has_setup"] = mh.has_setup(res)
-        item["setup"] = _setup_label(res)
+        item["setup"] = mh.setup_label(res)
         out.append(item)
     return out
-
-
-def _setup_label(result: dict[str, Any]) -> str:
-    if result.get("demand_zones"):
-        return "Demand setup"
-    if result.get("supply_zones"):
-        return "Supply setup"
-    if result.get("confirmation_zones"):
-        return "Confirmed zone"
-    return "No scan setup"
 
 
 def _tile_style(change_pct: float, ok: bool) -> tuple[str, str, str, str]:

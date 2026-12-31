@@ -26,10 +26,13 @@ import utils.export as export_mod  # noqa: E402
 from alerts.telegram import format_zone_alert  # noqa: E402
 from analysis.demand_supply import DemandSupplyAnalysis  # noqa: E402
 import ui.pages.analysis_results as results_page  # noqa: E402
+import data.market_heatmap as heatmap_data  # noqa: E402
 import ui.pages.dashboard as dashboard  # noqa: E402
+import ui.pages.market_heatmap as heatmap_page  # noqa: E402
+import ui.pages.market_overview as overview  # noqa: E402
 from analysis.trade_plan import (  # noqa: E402
     attach_trade_plan, build_trade_plan, latest_atr, plan_for_zone, plan_of,
-    room_text, setup_row, setup_zone, timeframe_text,
+    ROOM_NONE_NOTE, room_short, room_text, setup_row, setup_zone, timeframe_text,
 )
 from data.manager import plan_timeframe  # noqa: E402
 from ui.components.stock_detail import (  # noqa: E402
@@ -159,7 +162,10 @@ def test_no_opposing_zone_is_not_flagged():
     plan = _plan(510.0, demand=[_zone("demand", 500.0, 490.0)])
     assert plan["room_r"] is None and plan["opposing_proximal"] is None
     assert not plan["target1_blocked"]
-    assert room_text(plan) == "No opposing zone ahead"
+    # "No STRONG zone": the plan sees only displayed zones (score 5 or more,
+    # tested at most once), so it cannot say the way is clear.
+    assert room_text(plan) == "No strong zone ahead"
+    assert room_short(plan) == "None strong"
 
 
 def test_nearest_of_several_opposing_zones_counts():
@@ -406,7 +412,9 @@ def test_exports_carry_the_plan(tmp_path, monkeypatch):
     head, aaa, old = [list(r) for r in sheet.iter_rows(values_only=True)]
     at = head.index("Entry")
     assert head[at:at + 5] == ["Entry", "Stop Loss", "Target 1", "Target 2", "RR (Min)"]
-    assert aaa[at:at + 5] == [501.20, 488.80, 526.00, 538.40, "Clear"]
+    assert aaa[at:at + 5] == [501.20, 488.80, 526.00, 538.40, "None strong"]
+    # The cell is short, so the note beside it says what was not counted.
+    assert "No strong zone ahead" in aaa[-1] and "Weaker or repeatedly tested" in aaa[-1]
     assert old[-1].startswith("No Trade: ")
     assert export_mod.export_to_pdf(results, "WL", "Demand/Supply Zones").exists()
     assert "Entry 501.20 | Stop loss 488.80" in export_mod._pdf_plan_line(results["AAA"])
@@ -639,3 +647,180 @@ def test_trend_following_export_row_keeps_its_signal():
     tf = {"strategy": "Trend Following", "signal": "SELL", "strength": "Medium"}
     assert export_mod._setup_cells(tf) == [
         "SELL", "\u2014", "\u2014", "\u2014", "Medium", "\u2014"]
+
+
+# ---------------------------------------- the same zone on the dashboard too
+# AAA is the opposite-sides stock: plan on DEMAND (5.5), highest score SUPPLY
+# (7.0, against the trend). Under the old highest-score rule it was listed as
+# Best Short, counted Bearish and shown as a SELL that rendered as WAIT.
+def _scan() -> dict:
+    # SEL: trend DOWN, supply 540-560 scoring 6.0 is the plan -> SELL.
+    sell = attach_trade_plan(
+        _result(520.0, [], [_zone("supply", 540.0, 560.0, odd_score=6.0)],
+                trend="DOWN"), "Daily", "1y")
+    # BUY: trend UP, demand 500-490 scoring 7.0 is the plan -> BUY.
+    buy = attach_trade_plan(
+        _result(510.0, [_zone("demand", 500.0, 490.0)]), "Daily", "1y")
+    return {"AAA": _opposite_sides(), "BBB": _no_plan_result(), "SEL": sell,
+            "BUY": buy, "CCC": _result(100.0)}
+
+
+def test_best_long_and_short_follow_the_plans_side():
+    scan = _scan()
+    # BUY stocks by ODD: BUY 7.0, then AAA 5.5. AAA is long, on its plan.
+    assert overview._best_by_bias(scan, "bullish") == ["BUY", "AAA"]
+    # Only SEL is a SELL. AAA's 7.0 supply zone no longer makes it a short.
+    assert overview._best_by_bias(scan, "bearish") == ["SEL"]
+
+
+def test_wait_stocks_are_never_best_long_or_best_short():
+    # BBB has a demand zone scoring 6.0 but its Action is WAIT.
+    scan = _scan()
+    assert setup_row(scan["BBB"])["action"] == "WAIT"
+    listed = overview._best_by_bias(scan, "bullish", limit=99) + \
+        overview._best_by_bias(scan, "bearish", limit=99)
+    assert "BBB" not in listed and "CCC" not in listed
+
+    # A scan of WAIT stocks only: both lists are empty, not padded.
+    waits = {"BBB": _no_plan_result(), "CCC": _result(100.0)}
+    assert overview._best_by_bias(waits, "bullish") == []
+    assert overview._best_by_bias(waits, "bearish") == []
+
+
+def test_top_opportunities_lists_actions_first_then_wait():
+    rows = overview._top_opportunities(_scan())
+    # BUY/SELL by ODD (7.0, 6.0, 5.5), then WAIT (BBB 6.0). CCC has no zone.
+    assert [(r["symbol"], r["action"]) for r in rows] == [
+        ("BUY", "BUY"), ("SEL", "SELL"), ("AAA", "BUY"), ("BBB", "WAIT")]
+    aaa = rows[2]
+    assert (aaa["zone"], aaa["bias"], aaa["odd"], aaa["freshness"]) == (
+        "Demand", "Bullish", 5.5, "Tested")
+
+    # Every row equals the results table's row for that stock.
+    table = {r["symbol"]: r for r in _row_data(_scan())}
+    for row in rows:
+        same = table[row["symbol"]]
+        assert (row["zone"], row["odd"], row["action"], row["freshness"]) == (
+            same["zone"], same["odd"], same["action"], same["freshness"])
+
+    # Equal scores list by symbol, so the order never depends on scan order.
+    twins = {name: attach_trade_plan(
+        _result(510.0, [_zone("demand", 500.0, 490.0)]), "Daily", "1y")
+        for name in ("ZZZ", "MMM", "AAB")}
+    assert [r["symbol"] for r in overview._top_opportunities(twins)] == [
+        "AAB", "MMM", "ZZZ"]
+    assert [r["symbol"] for r in overview._top_opportunities(_scan(), limit=2)] == [
+        "BUY", "SEL"]
+
+
+def test_scan_breadth_counts_the_plans_side():
+    # Bullish: AAA (plan demand), BBB (demand, WAIT), BUY.  Bearish: SEL.
+    # Tradeable = stocks whose Action is BUY or SELL: AAA, SEL, BUY.
+    assert overview._scan_breadth(_scan()) == {
+        "scanned": 5, "tradeable": 3, "bullish": 3, "bearish": 1}
+    # The same counts as the results page's cards, which read the rows.
+    rows = _row_data(_scan())
+    assert sum(r["bias"] == "Bullish" for r in rows) == 3
+    assert sum(r["bias"] == "Bearish" for r in rows) == 1
+
+
+def test_heatmap_label_is_one_function_on_the_plans_side():
+    scan = _scan()
+    assert heatmap_data.setup_label(scan["AAA"]) == "Demand setup"
+    assert heatmap_data.setup_label(scan["SEL"]) == "Supply setup"
+    assert heatmap_data.setup_label(scan["BBB"]) == "Demand setup"   # fallback
+    assert heatmap_data.setup_label(scan["CCC"]) == "No scan setup"
+    assert heatmap_data.setup_label({}) == "No scan setup"
+    assert heatmap_data.setup_label(None) == "No scan setup"
+    assert heatmap_data.setup_label(
+        {"confirmation_zones": [_zone("demand", 90.0, 85.0)]}) == "Confirmed zone"
+
+    # A stock holding BOTH kinds of zone used to read "Demand setup" always.
+    both = attach_trade_plan(
+        _result(520.0, [_zone("demand", 500.0, 480.0, is_tradeable=False)],
+                [_zone("supply", 540.0, 560.0)], trend="DOWN"), "Daily", "1y")
+    assert heatmap_data.setup_label(both) == "Supply setup"
+
+    # The page has no copy of its own, and its overlay uses the shared one.
+    assert not hasattr(heatmap_page, "_setup_label")
+    assert not hasattr(heatmap_data, "_setup_label")
+    tiles = heatmap_page._overlay_stock_setups([{"symbol": "AAA"}, {"symbol": "SEL"}], scan)
+    assert [t["setup"] for t in tiles] == ["Demand setup", "Supply setup"]
+    # has_setup is unchanged: any displayed or confirmed zone counts.
+    assert [t["has_setup"] for t in tiles] == [True, True]
+    assert heatmap_data.setup_count(["AAA", "BBB", "CCC"], scan) == 2
+
+
+def test_a_zone_without_a_side_is_placed_by_its_list():
+    # Old fixtures and hand-made results carry bare zone dicts.
+    assert setup_row({"supply_zones": [{"odd_score": 6.0}]})["side"] == "Supply"
+    assert setup_row({"demand_zones": [{"odd_score": 6.0}]})["side"] == "Demand"
+
+
+# ------------------------------------------------------------ "None strong"
+def test_no_opposing_zone_is_worded_as_none_strong_everywhere():
+    result = attach_trade_plan(
+        _result(510.0, [_zone("demand", 500.0, 490.0)], symbol="AAA"), "Daily", "1y")
+    plan = result["trade_plan"]
+    assert plan["room_r"] is None
+
+    room = _plan_cells(plan)[3]
+    assert ">None strong<" in room and "Clear" not in room
+    assert "No strong zone ahead" in room                       # tooltip
+    assert "Weaker or repeatedly tested zones may still be ahead" in room
+
+    assert export_mod._pdf_plan_cells(result)[3] == "None strong"
+    line = export_mod._pdf_plan_line(result)
+    assert "Room: No strong zone ahead." in line and ROOM_NONE_NOTE in line
+
+    text = format_zone_alert("AAA", 510.0, result["demand_zones"][0], 1.0, "UP",
+                             plan=plan)
+    assert "Room: No strong zone ahead" in text
+    assert "opposing zone ahead" not in text and "Clear" not in text
+
+
+def test_room_wording_is_unchanged_when_a_zone_is_ahead():
+    # Supply at 560: room = (560 - 501.2) / 22.4 = 2.625 -> 2.62 (rounded down).
+    plan = _opposite_sides()["trade_plan"]
+    assert room_short(plan) == "2.62:1"
+    assert room_text(plan) == "2.62:1 to supply at 560.00"
+    assert "Weaker" not in _plan_cells(plan)[3]
+
+
+# ------------------------------------------------ export names (known issue 1)
+def test_results_page_exports_under_the_right_watchlist_and_strategy(
+        tmp_path, monkeypatch):
+    import openpyxl
+    import types
+
+    shown: list[str] = []
+    stub = types.SimpleNamespace(
+        session_state={"trading_type": "Options Trading",
+                       "enhancers": ["Fibonacci Confluence"]},
+        success=shown.append, error=shown.append,
+        download_button=lambda **kwargs: shown.append(kwargs["file_name"]),
+    )
+    monkeypatch.setattr(dashboard, "st", stub)
+    monkeypatch.setattr(dashboard, "get_all_alerts", lambda: [])
+    monkeypatch.setattr(export_mod, "get_export_dir", lambda: tmp_path)
+    ctx = {"wl_name": "F&O Stocks", "analysis_type": "Demand/Supply Zones"}
+
+    results_page._export_results("excel", {"AAA": _opposite_sides()}, ctx)
+    results_page._export_results("pdf", {"AAA": _opposite_sides()}, ctx)
+    assert not any("failed" in str(line) for line in shown), shown
+
+    xlsx, = tmp_path.glob("*.xlsx")
+    pdf, = tmp_path.glob("*.pdf")
+    # The watchlist names the file. It used to be the strategy, whose "/"
+    # pointed the path at a folder that does not exist.
+    assert xlsx.name.startswith("market_lens_F&O Stocks_")
+    assert pdf.name.startswith("market_lens_F&O Stocks_")
+    sheet = openpyxl.load_workbook(xlsx)["Summary"]
+    cells = dict(zip([c.value for c in sheet[1]], [c.value for c in sheet[2]]))
+    assert cells["Primary Strategy"] == "Demand/Supply Zones"
+    assert cells["Trading Type"] == "Options Trading"
+
+    from pdf_reader import pdf_text
+    text = pdf_text(pdf)
+    assert "Watchlist: F&O Stocks" in text
+    assert "Primary Strategy: Demand/Supply Zones" in text

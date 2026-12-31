@@ -185,7 +185,7 @@ Confirmed against the code. Ordered by likely impact.
 
 | # | Issue | Detail |
 |---|-------|--------|
-| 1 | **Swapped export arguments on the results page** | `ui/pages/analysis_results.py:186-190` passes `(results, ctx["analysis_type"], ctx["wl_name"])` but the signatures are `_do_export_excel/_do_export_pdf(results, wl_name, analysis_type)` — every export from the results page writes the strategy name into the watchlist field and vice versa (and into the filename). The dead `_render_filter_sort_bar` path passes them correctly, so this regressed in the page split (`96d5c36`). |
+| 1 | **FIXED (2026-12-31, feature/simplify-app) — Swapped export arguments on the results page** | Both names now go by keyword through `analysis_results._export_results`, and export file names are made path-safe (`export._file_part`). With the Demand/Supply strategy the swapped name carried a "/" into the file name, so the export pointed at a folder that did not exist. Original finding: `ui/pages/analysis_results.py:186-190` passes `(results, ctx["analysis_type"], ctx["wl_name"])` but the signatures are `_do_export_excel/_do_export_pdf(results, wl_name, analysis_type)` — every export from the results page writes the strategy name into the watchlist field and vice versa (and into the filename). The dead `_render_filter_sort_bar` path passes them correctly, so this regressed in the page split (`96d5c36`). |
 | 2 | **"All Chart Patterns" empties the pattern results table** | `ui/pages/pattern_results.py:219` offers `["All Families", *PATTERN_FAMILIES]`, and `PATTERN_FAMILIES[0]` is `"All Chart Patterns"`. Only the `"All Families"` literal bypasses filtering; selecting `"All Chart Patterns"` compares every match's family against that string and returns zero rows. Two "all" entries, one of which silently filters out everything. `"All Families"` is also a bare literal not declared in `pattern_types.py` — exactly the drift CLAUDE.md's single-source rule warns about. |
 | 3 | **FIXED (2026-12-31, feature/simplify-app) — NSE holiday table stopped at 2025** | 2026 (20 dates) and 2027 (19 dates) were fetched from NSE's own `/api/holiday-master?type=trading` (CM segment; `year=2027` for the second list) through the app's session and added to `_NSE_HOLIDAYS` — this is what sent eight stale alerts on 2026-12-25 (Christmas). `has_holidays_for_year()` was added, and the monitor logs one warning at start when the current year has no holidays listed, so the table cannot go stale silently again. |
 | 4 | **FIXED (2026-12-31, feature/simplify-app) — `alert_monitor._run_cycle` double-wrote the config** | The end-of-cycle `save_alert_config(config)` (which wrote back the stale snapshot loaded at cycle start, undoing any settings change the app saved mid-cycle) was removed — every sent alert is already persisted through `_flush_history`'s re-read-and-merge, so the save added nothing and could only destroy. The monitor persists only what it owns (alert history, scan guards, gap registry), always by merge. |
@@ -348,11 +348,27 @@ Known differences, all by design:
   sort, Status / Strength filters, summary cards), the sidebar screener's
   score / strength / proximity test, the Excel and PDF exports, and the chart
   page's header badge and Setup rail.
-- **Still on the old rule, by decision:** the dashboard's Top Opportunities,
-  top bullish / bearish lists, scan breadth and selected-stock card (highest
-  score), the heatmap's setup label (demand first), and the engine's own
-  `status` / `strength` / `summary` text (nearest zone by midpoint). The Zone
-  Confirmation screener mode also keeps its own zone list.
+- **Tidy-up (2026-12-31): the dashboard and heatmap follow too.** Best Long /
+  Best Short, Top Opportunities, scan breadth, the selected-stock card and the
+  heatmap tile label (one shared `market_heatmap.setup_label`) now read
+  `setup_row`. Best Long lists only BUY stocks and Best Short only SELL; Top
+  Opportunities lists BUY and SELL first, then WAIT, each by ODD score, and
+  shows the real Action. Breadth "Tradeable" is the count of BUY and SELL
+  stocks. `has_setup` and `setup_count` are unchanged.
+- **Still separate, by decision:** `_zone_state_counts` (near demand / near
+  supply / waiting: zones near price, a different question), the engine's own
+  `status` / `strength` / `summary` text (nearest zone by midpoint), and the
+  Zone Confirmation screener mode, which keeps its own zone list.
+- **"Clear" was an overstatement.** The plan only sees displayed zones (score 5
+  or more, tested at most once), so a plan with nothing ahead now reads "No
+  strong zone ahead" (panel, Telegram, exports) or "None strong" (table and
+  export cells), with a note that weaker or repeatedly tested zones are not
+  counted. Wording only.
+- **PDF export text.** The rupee sign printed as a black box (Helvetica has no
+  such glyph; reportlab fell back to a symbol font) and "M&M" / "F&O" printed
+  as "M&M;" / "F&O;" (unescaped Paragraph markup). The PDF now writes "Rs."
+  and escapes every outside string. Excel and the screen keep the rupee sign.
+  The summary table is 431.6pt of 439.27pt at worst case, pinned by a test.
 - **An alert can say "No trade plan".** Alerts fire for the nearest zone on
   either side, including zones against the trend.
 

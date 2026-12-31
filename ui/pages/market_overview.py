@@ -23,7 +23,7 @@ import html
 
 import streamlit as st
 
-from analysis.trade_plan import TARGET1_R, plan_of
+from analysis.trade_plan import TARGET1_R, plan_of, setup_row
 from data import market_heatmap as mh
 from data.market_indices import INDEX_TICKERS, fetch_all_indices, fetch_index_snapshot, market_bias
 from config.preferences import load_preferences
@@ -151,47 +151,51 @@ def _zone_state_counts(results: dict[str, dict]) -> dict[str, int]:
     return counts
 
 
-def _best_by_bias(results: dict[str, dict], bias: str, limit: int = 3) -> list[str]:
-    """Top symbols on one side, ranked by their best zone score.
+def _setup_rows(results: dict[str, dict]) -> list[dict]:
+    """One row per scanned stock that has a zone, strongest first.
 
-    Bias is taken from the category of the stock's best-scoring zone, NOT from
-    ``result["status"]``. Status is "neutral" for the large majority of
-    stocks, so filtering on it returned a single name where the table below
-    was showing thirty — the two panels described the same scan and disagreed.
+    Every value is ``trade_plan.setup_row``'s: the trade plan's zone when the
+    stock has a plan, its highest-scoring zone otherwise. That is the SAME
+    zone the results table, the exports and the chart page describe, so no
+    panel on this page can name a different side for a stock than they do.
+
+    Order: stocks with an Action (BUY / SELL) before WAIT, then ODD score
+    high to low, then symbol, so equal scores always list the same way.
     """
-    side = "demand" if bias == "bullish" else "supply"
-    scored: list[tuple[float, str]] = []
+    rows: list[dict] = []
     for sym, res in results.items():
-        zones = [*(res.get("demand_zones") or []), *(res.get("supply_zones") or [])]
-        if not zones:
+        setup = setup_row(res)
+        if setup["zone"] is None:
             continue
-        best = max(zones, key=lambda z: z.get("odd_score", 0))
-        if best.get("category") == side:
-            scored.append((best.get("odd_score", 0), sym))
-    scored.sort(reverse=True)
-    return [s for _, s in scored[:limit]]
+        rows.append({
+            "symbol": sym,
+            "bias": setup["bias"],
+            "zone": setup["side"],
+            "freshness": setup["freshness"],
+            "odd": setup["odd"],
+            "action": setup["action"],
+            "tradeable": setup["tradeable"],
+            "reason": str(res.get("summary", ""))[:60],
+        })
+    rows.sort(key=lambda r: (r["action"] == "WAIT", -r["odd"], r["symbol"]))
+    return rows
+
+
+def _best_by_bias(results: dict[str, dict], bias: str, limit: int = 3) -> list[str]:
+    """Top symbols for Best Long (``"bullish"``) or Best Short (``"bearish"``).
+
+    Only stocks whose Action is BUY (long) or SELL (short) qualify, ranked by
+    ODD score. A WAIT stock is never listed: its zone is against the trend,
+    and naming it "best long" beside a WAIT badge would contradict itself.
+    An empty list means none qualified.
+    """
+    action = "BUY" if bias == "bullish" else "SELL"
+    return [r["symbol"] for r in _setup_rows(results) if r["action"] == action][:limit]
 
 
 def _top_opportunities(results: dict[str, dict], limit: int = 10) -> list[dict]:
-    """Rows for the Top Opportunities table, best score first."""
-    rows: list[dict] = []
-    for sym, res in results.items():
-        zones = [*(res.get("demand_zones") or []), *(res.get("supply_zones") or [])]
-        if not zones:
-            continue
-        best = max(zones, key=lambda z: z.get("odd_score", 0))
-        rows.append({
-            "symbol": sym,
-            "bias": "Bullish" if best.get("category") == "demand" else "Bearish",
-            "zone": (best.get("category") or "").title(),
-            "freshness": "Fresh" if best.get("is_fresh") else "Tested",
-            "odd": best.get("odd_score", 0.0),
-            "action": "BUY" if best.get("category") == "demand" else "SELL",
-            "tradeable": bool(best.get("is_tradeable")),
-            "reason": res.get("summary", "")[:60],
-        })
-    rows.sort(key=lambda r: r["odd"], reverse=True)
-    return rows[:limit]
+    """Rows for the Top Opportunities table: BUY and SELL first, then WAIT."""
+    return _setup_rows(results)[:limit]
 
 
 def _source_credentials() -> tuple[tuple[str, str], ...]:
@@ -241,19 +245,19 @@ def _all_market_universe() -> tuple[str, tuple[str, ...]]:
 
 
 def _scan_breadth(results: dict[str, dict]) -> dict[str, int]:
-    """Mutually comprehensible breadth counts for the latest saved scan."""
+    """Breadth counts for the latest saved scan, from ``setup_row``.
+
+    Bullish / Bearish is the side of each stock's summary zone, the same
+    count as the results page's Bullish / Bearish cards. Tradeable is the
+    number of stocks whose Action is BUY or SELL.
+    """
     breadth = {"scanned": len(results), "tradeable": 0, "bullish": 0, "bearish": 0}
     for res in results.values():
-        zones = [*(res.get("demand_zones") or []), *(res.get("supply_zones") or [])]
-        if not zones:
+        setup = setup_row(res)
+        if setup["zone"] is None:
             continue
-        best = max(zones, key=lambda zone: float(zone.get("odd_score", 0) or 0))
-        if best.get("category") == "demand":
-            breadth["bullish"] += 1
-        elif best.get("category") == "supply":
-            breadth["bearish"] += 1
-        if any(zone.get("is_tradeable") for zone in zones):
-            breadth["tradeable"] += 1
+        breadth["bullish" if setup["bias"] == "Bullish" else "bearish"] += 1
+        breadth["tradeable"] += setup["tradeable"]
     return breadth
 
 
@@ -470,7 +474,7 @@ def _render_scan_overview(results: dict[str, dict]) -> None:
         ]
         for column, label, symbols, colour in leaders:
             with column:
-                text = ", ".join(symbols) if symbols else "—"
+                text = ", ".join(symbols) if symbols else "None in this scan"
                 st.markdown(
                     f"<div style='padding:4px 0 7px;border-bottom:1px solid #ECEEF1;'>"
                     f"<div style='font-size:0.64rem;color:#7A818D;font-weight:800;"
@@ -704,7 +708,7 @@ def _render_opportunity_table(rows: list[dict]) -> None:
     body = ""
     for i, r in enumerate(rows, 1):
         tone = "bullish" if r["bias"] == "Bullish" else "bearish"
-        act_tone = "bullish" if r["action"] == "BUY" else "bearish"
+        act_tone = {"BUY": "bullish", "SELL": "bearish"}.get(r["action"], "warning")
         cells = [
             str(i),
             f"<b>{html.escape(r['symbol'])}</b>",
@@ -713,8 +717,7 @@ def _render_opportunity_table(rows: list[dict]) -> None:
             bias_pill(r["freshness"], "info" if r["freshness"] == "Fresh" else "muted"),
             f"<b>{r['odd']:.1f}</b>",
             dash, dash, dash, dash,
-            bias_pill(r["action"] if r["tradeable"] else "WAIT",
-                      act_tone if r["tradeable"] else "warning"),
+            bias_pill(r["action"], act_tone),
             f"<span style='color:#6B6B63;'>{html.escape(r['reason'])}</span>",
         ]
         body += "<tr>" + "".join(
@@ -739,20 +742,22 @@ def _render_selected_stock(results: dict[str, dict]) -> None:
         "Stock", symbols, key="mo_selected_stock", label_visibility="collapsed",
     )
     res = results.get(pick, {})
-    zones = [*(res.get("demand_zones") or []), *(res.get("supply_zones") or [])]
-    best = max(zones, key=lambda z: z.get("odd_score", 0)) if zones else {}
+    # The same zone and Action the results table shows for this stock.
+    setup = setup_row(res)
+    best = setup["zone"] or {}
+    action_tone = {"BUY": "bullish", "SELL": "bearish"}.get(
+        setup["action"], "warning" if best else "muted")
 
-    price = res.get("current_price", 0.0)
+    price = float(res.get("current_price") or 0.0)
     st.markdown(
         f"<div style='font-size:1.2rem;font-weight:700;'>₹{price:,.2f}</div>"
-        f"<div style='font-size:0.78rem;color:#6B6B63;'>"
-        f"{html.escape(res.get('status', 'neutral').title())}</div>",
+        f"<div style='margin:2px 0 4px;'>{bias_pill(setup['action'], action_tone)}</div>",
         unsafe_allow_html=True,
     )
     if best:
-        kv_row("Zone", f"{best.get('zone_type', '')} "
-                       f"({'Fresh' if best.get('is_fresh') else 'Tested'})")
-        kv_row("ODD Score", f"{best.get('odd_score', 0):.1f} / 7")
+        kv_row("Zone", f"{setup['side']} {best.get('zone_type', '')} "
+                       f"({setup['freshness']})")
+        kv_row("ODD Score", f"{setup['odd']:.1f} / 7")
         kv_row("EMA 20", "Confluence" if best.get("ema20_enhancer") else "None")
         kv_row("Setup Status", best.get("entry_recommendation", "—"))
     else:

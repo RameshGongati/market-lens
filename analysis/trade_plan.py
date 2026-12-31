@@ -43,6 +43,12 @@ TARGET2_R = 3
 
 _NO_TRADE = "No Trade"   # scoring.entry_recommendation's label below score 5
 
+# Wording for "nothing between the entry and the targets". The plan only sees
+# DISPLAYED zones, so this is never a promise that the way is clear.
+ROOM_NONE_SHORT = "None strong"
+ROOM_NONE_NOTE = ("Only zones scoring 5 or more and tested at most once are "
+                  "counted. Weaker or repeatedly tested zones may still be ahead.")
+
 # A confirmed zone reads "Strong" from this score, "Moderate" below it. Confirmed
 # zones sit on their own ladder (2.5 / 3.5 / 4.5 / 5.5), hence the half point.
 _STRONG_CONFIRMATION_SCORE = 4.5
@@ -249,7 +255,12 @@ def setup_row(result: dict[str, Any] | None) -> dict[str, Any]:
 
     plan = result.get("trade_plan")
     from_plan = isinstance(plan, dict) and bool(plan.get("ok"))
-    demand = zone.get("category") == "demand"
+    # Every real zone names its side. A bare zone dict is placed by the list
+    # it sits in, so a zone is never reported with no side at all.
+    category = zone.get("category") or (
+        "demand" if any(zone is z for z in result.get("demand_zones") or [])
+        else "supply")
+    demand = category == "demand"
     tradeable = bool(zone.get("is_tradeable"))
 
     # With a plan, "confirmed" is a statement about the plan's zone only.
@@ -269,7 +280,7 @@ def setup_row(result: dict[str, Any] | None) -> dict[str, Any]:
         freshness = "—"
     return {
         "zone": zone, "from_plan": from_plan,
-        "side": str(zone.get("category") or "").title(),
+        "side": category.title(),
         "bias": "Bullish" if demand else "Bearish",
         "freshness": freshness,
         "odd": float(zone.get("odd_score") or 0.0),
@@ -289,11 +300,20 @@ def timeframe_text(plan: dict[str, Any]) -> str:
 
 
 def room_text(plan: dict[str, Any]) -> str:
-    """Room to the opposing zone in words, e.g. ``3.40:1 to supply at 540.00``."""
+    """Room to the opposing zone in words, e.g. ``3.40:1 to supply at 540.00``.
+
+    Without one it says "no STRONG zone": only displayed zones are counted
+    (see ``ROOM_NONE_NOTE``), so "no zone" or "clear" would overstate it.
+    """
     if plan["room_r"] is None:
-        return "No opposing zone ahead"
+        return "No strong zone ahead"
     side = "supply" if plan["category"] == "demand" else "demand"
     return f"{plan['room_r']:.2f}:1 to {side} at {plan['opposing_proximal']:,.2f}"
+
+
+def room_short(plan: dict[str, Any]) -> str:
+    """Room for a narrow table cell: ``3.40:1`` or ``None strong``."""
+    return ROOM_NONE_SHORT if plan["room_r"] is None else f"{plan['room_r']:.2f}:1"
 
 
 # --------------------------------------------------------------------- helpers

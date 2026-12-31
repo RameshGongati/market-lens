@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 import utils.export as export_mod
+from pdf_reader import pdf_text
 from utils.export import (
     _last_cross_text,
     _normalise_results,
@@ -396,3 +397,97 @@ def test_exports_dir_delegates_to_get_export_dir(
     sentinel = tmp_path / "resolved"
     monkeypatch.setattr(export_mod, "get_export_dir", lambda: sentinel)
     assert export_mod.exports_dir() == sentinel
+
+
+# ---------------------------------------------------------------------------
+# PDF text: rupee sign and "&" (read back out of the generated file)
+# ---------------------------------------------------------------------------
+
+def _mm_result() -> dict[str, Any]:
+    # "M&M" with a summary carrying every character a Paragraph treats as markup.
+    return {
+        "symbol": "M&M", "current_price": 3421.0, "change_pct": 1.2,
+        "status": "bullish", "strength": "Strong", "trend": "UP",
+        "summary": "Trend: UP | P&L <ok> | above 3,400",
+        "demand_zones": [_zone(zone_type="DBR", proximal=3400.0, distal=3340.0)],
+        "supply_zones": [], "all_zones": [_zone()],
+    }
+
+
+def test_pdf_prints_ampersands_as_typed(tf_result: dict) -> None:
+    path = export_to_pdf(
+        {"M&M": _mm_result(), "L&T": dict(tf_result, symbol="L&T")},
+        "F&O Stocks", "Demand/Supply Zones",
+        trading_type="Swing & Positional", primary_strategy="Demand/Supply Zones",
+        enhancers=["EMA 20 <Confluence>", "RSI"],
+    )
+    text = pdf_text(path)
+
+    assert "Watchlist: F&O Stocks" in text
+    assert "Trading Type: Swing & Positional" in text
+    assert "Enhancers:EMA 20 <Confluence>, RSI" in text.replace(": ", ":")
+    assert "M&M \u2014 BUY" in text and "L&T \u2014 BUY" in text   # section headings
+    assert "P&L <ok> | above 3,400" in text                    # summary text, whole
+    # What the unescaped markup used to print.
+    for broken in ("F&O;", "M&M;", "L&T;", "P&L;", "&amp;", "&lt;"):
+        assert broken not in text
+
+
+def test_pdf_has_no_rupee_glyph(tf_result: dict) -> None:
+    path = export_to_pdf(
+        {"M&M": _mm_result(), "INFY": tf_result}, "TestWL", "Demand/Supply Zones")
+    text = pdf_text(path)
+
+    assert "Price (Rs.)" in text                  # summary table header
+    assert "Rs. 3,421.00" in text                 # summary cell and price line
+    assert "Price: Rs. 3,421.00" in text
+    assert "\u20b9" not in text
+    # Helvetica has no rupee glyph; reportlab fell back to a symbol font for
+    # it, which is the black box. No fallback font may be in the file at all.
+    raw = path.read_bytes()
+    assert b"ZapfDingbats" not in raw and b"/Symbol" not in raw
+
+
+def test_rupee_sign_stays_in_excel(ds_result: dict) -> None:
+    import openpyxl
+
+    sheet = openpyxl.load_workbook(
+        export_to_excel({"RELIANCE": ds_result}, "TestWL", "Demand/Supply Zones")
+    )["Summary"]
+    assert "Price (\u20b9)" in [cell.value for cell in sheet[1]]
+    assert export_mod._fmt_price(1178.0) == "\u20b91,178.00"
+    assert export_mod._pdf_plain("\u20b91,178.00") == "Rs. 1,178.00"
+    assert export_mod._pdf_markup("M&M at \u20b95") == "M&amp;M at Rs. 5"
+
+
+def test_pdf_summary_table_fits_the_page_at_worst_case() -> None:
+    """The widest row the F&O universe can produce stays inside the margins.
+
+    A4 is 595.27pt wide and the document keeps reportlab's 72pt margins plus
+    6pt of frame padding each side: 595.27 - 2 x 78 = 439.27pt for the table.
+    """
+    from reportlab.platypus import Table, TableStyle
+
+    pad = export_mod._PDF_SUMMARY_PADDING
+    widest = ["BAJAJHLDNG", "WAIT", "Demand", "6.5", "Very Strong",
+              export_mod._pdf_plain(export_mod._fmt_price(123456.75)), "+12.34%",
+              "1,23,456.78", "1,23,456.78", "1,23,456.78", "12.34:1 (!)"]
+    no_room = [*widest[:-1], "None strong"]
+    table = Table([export_mod._PDF_SUMMARY_HEADER, widest, no_room])
+    table.setStyle(TableStyle([
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), export_mod._PDF_SUMMARY_FONT_SIZE),
+        ("LEFTPADDING", (0, 0), (-1, -1), pad),
+        ("RIGHTPADDING", (0, 0), (-1, -1), pad),
+    ]))
+    width, _height = table.wrap(439.27, 1000)
+    assert len(export_mod._PDF_SUMMARY_HEADER) == len(widest) == 11
+    assert width <= 439.27
+
+
+def test_file_names_survive_awkward_watchlist_names(ds_result: dict) -> None:
+    assert export_mod._file_part("F&O Stocks") == "F&O Stocks"
+    assert export_mod._file_part("Nifty 50/Bank: A*") == "Nifty 50_Bank_ A_"
+    assert export_mod._file_part("") == "export"
+    path = export_to_excel({"RELIANCE": ds_result}, "Banks/NBFC", "Demand/Supply Zones")
+    assert path.exists() and path.name.startswith("market_lens_Banks_NBFC_")

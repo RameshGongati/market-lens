@@ -12,7 +12,7 @@ A separate **Chart Pattern Scanner** sits alongside the GTF engine — triangles
 - **Storage:** SQLite (`~/.market-lens/market_lens.db`, 7 tables) for watchlists, analysis results, alerts, notes, the last-scan snapshot and the pattern-scan cache; JSON (`~/.market-lens/user_preferences.json`) for preferences
 - **Alerts:** Telegram Bot API, config in `config/alert_config.json` (gitignored — holds the bot token)
 - **Export:** openpyxl (Excel), reportlab (PDF)
-- **Tests:** pytest (706 tests across 36 files)
+- **Tests:** pytest (720 tests across 36 files)
 - **Dependency note:** `jugaad-data` is installed in the venv but MISSING from `requirements.txt` — a fresh `pip install -r requirements.txt` breaks the Jugaad source. Research-only deps (matplotlib, mplfinance, python-docx) live in `requirements-research.txt` and are NOT needed to run the app
 
 ## Repo Structure
@@ -28,7 +28,9 @@ analysis/
                                 #   table, exports and Telegram zone alert. Pure; never writes to
                                 #   a zone. Misleading cases return no plan + reason (Gotcha 36).
                                 #   Also owns setup_zone / setup_row: the ONE zone a stock's
-                                #   summary describes (the plan's zone, else the highest score)
+                                #   summary describes (the plan's zone, else the highest score).
+                                #   Room with nothing ahead reads "No strong zone ahead" /
+                                #   "None strong" (ROOM_NONE_NOTE says why), never "Clear"
   short_term.py                 # Legacy single-axis module; only _compute_rsi still used (chart RSI subplot)
   long_term.py, intraday.py     # Legacy single-axis modules — no importers, kept pending review
   zone_engine/                  # Core GTF engine (all zone detection lives here)
@@ -115,6 +117,7 @@ data/
                                 #   Asia's same-morning OPENS are shown, never their prior closes
                                 #   (measured as noise); flags fire only at validated thresholds
   market_heatmap.py             # Heatmap universe: 20 index/sector groups, batched Yahoo quotes,
+                                #   setup_label (the ONE tile label, side from setup_row),
                                 #   unweighted-basket fallback for patchy sector indices
   nse_indices.py                # Refreshes predefined_watchlists.json from live NSE: writes the
                                 #   TRACKED repo file ATOMICALLY, only when a list changed, then
@@ -229,7 +232,10 @@ storage/database.py             # SQLite CRUD (7 tables, incl. pattern_scans and
                                 #   single-row latest_analysis_snapshot)
 utils/
   helpers.py                    # Currency formatting, stock list loading, company names
-  export.py                     # Excel + PDF export
+  export.py                     # Excel + PDF export. Zone columns come from setup_row. PDF only:
+                                #   the rupee sign is written "Rs." (Helvetica has no glyph) and
+                                #   every outside string goes through _pdf_markup before it is
+                                #   put in Paragraph markup ("M&M" printed as "M&M;" otherwise)
   market_hours.py               # NSE market hours, holidays (2024-2027, fetched from NSE's
                                 #   holiday-master API 2026-12-31), countdown.
                                 #   has_holidays_for_year feeds the monitor's staleness warning
@@ -237,7 +243,8 @@ utils/
   logger.py                     # File + console logging
 watchlist/manager.py            # Business-rule layer over DB (limits, uniqueness)
 watchlist/models.py             # Watchlist & Stock dataclasses
-tests/                          # 36 test files, 706 tests
+tests/                          # 36 test files, 720 tests (+ pdf_reader.py, a stdlib
+                                #   PDF text reader the export tests share)
 ```
 
 ## Running Locally
@@ -409,7 +416,7 @@ After completing any task from `docs/requirements.md`, update both `docs/require
 
 35. **"F&O universe" and "F&O Stocks" are different things on the Reports page.** The first is the `Only F&O` toggle; the second is a predefined watchlist that happens to hold the same 208 symbols. With the toggle off the page falls back to the sidebar watchlist and labels it with that watchlist's own name, so a user whose watchlist is already `F&O Stocks` sees 208 either way and the toggle looks broken. It is not — check which label is showing before debugging. Related: the earnings cache is valid for one CALENDAR DAY, so the first visit each morning legitimately shows an empty table and a prompt to refresh.
 
-36. **A trade plan belongs to the bars it came from.** `build_trade_plan` reads the zones, `current_price` and `atr14` off one analysis result, so call `attach_trade_plan` AFTER the live price is written to that result. Two surfaces can differ without a bug: the scan loads 1y of daily bars and the chart 5y, so the chart may see an older zone (3 of 50 large caps had different levels). `timeframe_text` prints the history for that reason. One zone per stock: the scan table (with its sort, Status/Strength filters and the sidebar screener's score/strength/proximity test), the exports and the chart page's header badge and Setup rail all take their zone from `trade_plan.setup_row`, which is the plan's zone when there is a plan and the highest-scoring zone only when there is none. Never pick `max(zones, key=odd_score)` on a new surface. The dashboard (top opportunities, bullish/bearish lists, breadth, the selected-stock card) and the heatmap setup label still use the old highest-score or first-side rule, by decision. Alerts fire for zones the plan is not about: always pass the plan through `plan_for_zone`, or a supply alert carries a demand entry. Yahoo prices are 32-bit; compare them to the paisa.
+36. **A trade plan belongs to the bars it came from.** `build_trade_plan` reads the zones, `current_price` and `atr14` off one analysis result, so call `attach_trade_plan` AFTER the live price is written to that result. Two surfaces can differ without a bug: the scan loads 1y of daily bars and the chart 5y, so the chart may see an older zone (3 of 50 large caps had different levels). `timeframe_text` prints the history for that reason. One zone per stock: the scan table (with its sort, Status/Strength filters and the sidebar screener's score/strength/proximity test), the exports and the chart page's header badge and Setup rail all take their zone from `trade_plan.setup_row`, which is the plan's zone when there is a plan and the highest-scoring zone only when there is none. Never pick `max(zones, key=odd_score)` on a new surface. The dashboard (Best Long / Best Short, Top Opportunities, breadth, the selected-stock card) and the heatmap tile label (`data.market_heatmap.setup_label`, the only copy) read it too. Best Long lists only BUY stocks and Best Short only SELL, so a WAIT stock is never a "best" anything. Only `_zone_state_counts` (near demand / near supply / waiting) is separate on purpose: it counts zones near price, a different question. Alerts fire for zones the plan is not about: always pass the plan through `plan_for_zone`, or a supply alert carries a demand entry. Yahoo prices are 32-bit; compare them to the paisa.
 
 ## Critical Instruction
 

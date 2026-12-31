@@ -20,7 +20,13 @@ import html
 
 import streamlit as st
 
-from analysis.trade_plan import plan_of, room_text, setup_row
+from analysis.trade_plan import (
+    ROOM_NONE_NOTE,
+    plan_of,
+    room_short,
+    room_text,
+    setup_row,
+)
 from storage.database import save_latest_analysis_snapshot
 from ui.components.stock_card import build_detail_url
 from ui.components.panels import (
@@ -191,13 +197,23 @@ def _render_header(ctx: dict) -> None:
                             use_container_width=True, disabled=not results):
                 if st.button("Excel (.xlsx)", key="ar_xls",
                              use_container_width=True):
-                    _do_export_excel(results, ctx["analysis_type"],
-                                     ctx["wl_name"])
+                    _export_results("excel", results, ctx)
                 if st.button("PDF", key="ar_pdf", use_container_width=True):
-                    _do_export_pdf(results, ctx["analysis_type"],
-                                   ctx["wl_name"])
+                    _export_results("pdf", results, ctx)
         with c3:
             _back_button()
+
+
+def _export_results(kind: str, results: dict[str, dict], ctx: dict) -> None:
+    """Export *results* as ``"excel"`` or ``"pdf"`` under the scan's own names.
+
+    The two names go by KEYWORD. Both are plain strings, so passing them by
+    position in the wrong order raised nothing: the strategy name went into
+    the file name and the watchlist line, and the watchlist name into the
+    strategy slot.
+    """
+    export = _do_export_excel if kind == "excel" else _do_export_pdf
+    export(results, wl_name=ctx["wl_name"], analysis_type=ctx["analysis_type"])
 
 
 def _render_filter_strip(ctx: dict) -> None:
@@ -595,7 +611,10 @@ def _plan_cells(plan: dict) -> list[str]:
     title = html.escape(room_text(plan), quote=True)
     if blocked:
         title += ". The opposing zone is before Target 1"
-    room = "Clear" if plan["room_r"] is None else f"{plan['room_r']:.2f}:1"
+    if plan["room_r"] is None:
+        # "None strong", never "Clear": zones the plan cannot see may be ahead.
+        title += ". " + html.escape(ROOM_NONE_NOTE, quote=True)
+    room = room_short(plan)
     return [
         entry,
         f"<b style='color:#C23B33;'>{plan['stop_loss']:,.2f}</b>",

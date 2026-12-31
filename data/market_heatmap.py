@@ -18,6 +18,7 @@ from typing import Any
 
 import pandas as pd
 
+from analysis.trade_plan import setup_row
 from utils.helpers import get_company_name
 
 logger = logging.getLogger(__name__)
@@ -713,18 +714,23 @@ def stock_tiles_for_symbols(
             "volume": int(quote.get("volume", 0) or 0),
             "ok": bool(quote.get("ok")),
             "has_setup": has_setup(res),
-            "setup": _setup_label(res),
+            "setup": setup_label(res),
         })
     return rows
 
 
-def _setup_label(result: dict[str, Any]) -> str:
-    if not result:
-        return "No scan setup"
-    if result.get("demand_zones"):
-        return "Demand setup"
-    if result.get("supply_zones"):
-        return "Supply setup"
+def setup_label(result: dict[str, Any] | None) -> str:
+    """The setup line on a stock tile, e.g. ``Demand setup``.
+
+    The ONE version, used by this module and by the heatmap page. The side is
+    ``trade_plan.setup_row``'s: the trade plan's zone when the stock has a
+    plan, its highest-scoring zone otherwise. It used to read "Demand setup"
+    for any stock with a demand zone, even one whose plan was a supply zone.
+    """
+    result = result or {}
+    setup = setup_row(result)
+    if setup["zone"] is not None:
+        return f"{setup['side']} setup"
     if result.get("confirmation_zones"):
         return "Confirmed zone"
     return "No scan setup"
