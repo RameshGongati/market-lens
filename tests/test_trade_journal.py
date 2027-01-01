@@ -230,6 +230,29 @@ def test_practice_trades_never_affect_real_totals():
 
 
 # ------------------------------------------------------------------ checking
+def test_an_empty_price_or_reason_is_not_an_exit_and_a_typed_zero_is():
+    trade = _trade()
+    day = dt.date(2027, 1, 12)
+    missing_price = ("Type the price received per share (0 if the option "
+                     "expired worthless).")
+    missing_reason = "Choose the reason the trade was closed."
+    # An empty price is MISSING, not 0: nothing was typed.
+    for empty in (None, ""):
+        assert tj.exit_errors(trade, exit_price=empty, exit_date=day,
+                              exit_reason="Target 1") == [missing_price]
+    # An empty reason is refused too, whatever the price.
+    for empty in (None, ""):
+        assert tj.exit_errors(trade, exit_price=60.0, exit_date=day,
+                              exit_reason=empty) == [missing_reason]
+    # The form as it opens, with both empty: both are asked for.
+    assert tj.exit_errors(trade, exit_price=None, exit_date=day,
+                          exit_reason=None) == [missing_price, missing_reason]
+    # A typed 0 is an answer: the option expired worthless.
+    for zero in (0, 0.0, "0"):
+        assert tj.exit_errors(trade, exit_price=zero, exit_date=day,
+                              exit_reason="Expired") == []
+
+
 def test_an_exit_date_before_the_entry_date_is_refused():
     trade = _trade(entry_date="2027-01-04")
     ok = dict(exit_price=60.0, exit_reason="Target 1", charges=None)
@@ -252,8 +275,8 @@ def test_exit_price_reason_and_charges_are_checked():
         "The price received must be 0 or more."]
     assert tj.exit_errors(trade, exit_price=None, exit_date=None,
                           exit_reason="Because") == [
-        "The price received must be 0 or more.", "The exit date is missing.",
-        "Choose the reason the trade was closed."]
+        "Type the price received per share (0 if the option expired worthless).",
+        "The exit date is missing.", "Choose the reason the trade was closed."]
     assert tj.exit_errors(trade, exit_price=1.0, exit_date=day,
                           exit_reason="Other", charges=-5) == [
         "Total charges must be 0 or more."]
@@ -849,6 +872,7 @@ def test_closing_a_trade_shows_its_profit_after_charges():
 def test_the_page_refuses_an_exit_before_the_entry_and_allows_a_worthless_expiry():
     db.add_journal_trade(_trade(entry_date="2027-01-04"))
     at = _journal()
+    at.number_input(key="jclose_price_1").set_value(0.0)      # typed, not left
     at.date_input(key="jclose_date_1").set_value(dt.date(2027, 1, 3))
     at.selectbox(key="jclose_reason_1").select("Expired")
     at = at.button(key="jclose_save_1").click().run()
@@ -857,7 +881,7 @@ def test_the_page_refuses_an_exit_before_the_entry_and_allows_a_worthless_expiry
         "is before the entry date (04 Jan 2027)."]
     assert tj.is_open(db.get_journal_trade(1))
 
-    # Price received left at 0: expired worthless, the whole 8,590 is lost.
+    # Price received typed as 0: expired worthless, the whole 8,590 is lost.
     at.date_input(key="jclose_date_1").set_value(dt.date(2027, 1, 19))
     at = at.button(key="jclose_save_1").click().run()
     closed = db.get_journal_trade(1)
@@ -867,6 +891,54 @@ def test_the_page_refuses_an_exit_before_the_entry_and_allows_a_worthless_expiry
     assert _flashes(at) == [
         "Closed M&M 23 Feb 2027 3600 CE: \u2212\u20b98,590 (\u2212100.0% of the "
         "premium paid) after charges."]
+
+
+def test_the_close_form_starts_empty_and_a_stray_click_closes_nothing():
+    db.add_journal_trade(_trade())
+    at = _journal()
+    # Both start empty. The form used to open at 0 and "Target 1", so one
+    # stray click saved a total loss marked as a target hit.
+    assert at.number_input(key="jclose_price_1").value is None
+    assert at.selectbox(key="jclose_reason_1").value is None
+    close_form = lambda page: next(                           # noqa: E731
+        e for e in page.expander if e.label == "Close this trade")
+    assert close_form(at).proto.expanded is False
+
+    at = at.button(key="jclose_save_1").click().run()
+    assert not at.exception
+    # The refused form stays open, ready for what is missing.
+    assert close_form(at).proto.expanded is True
+    assert _flashes(at) == [
+        "M&M 23 Feb 2027 3600 CE was not closed. Type the price received per "
+        "share (0 if the option expired worthless). Choose the reason the "
+        "trade was closed."]
+    assert tj.is_open(db.get_journal_trade(1))
+
+    # A price with no reason is refused ...
+    at.number_input(key="jclose_price_1").set_value(60.0)
+    at = at.button(key="jclose_save_1").click().run()
+    assert _flashes(at) == [
+        "M&M 23 Feb 2027 3600 CE was not closed. Choose the reason the trade "
+        "was closed."]
+    assert tj.is_open(db.get_journal_trade(1))
+
+
+def test_a_reason_without_a_price_is_refused_and_a_typed_zero_is_accepted():
+    db.add_journal_trade(_trade())
+    at = _journal()
+    at.selectbox(key="jclose_reason_1").select("Expired")
+    at = at.button(key="jclose_save_1").click().run()
+    assert _flashes(at) == [
+        "M&M 23 Feb 2027 3600 CE was not closed. Type the price received per "
+        "share (0 if the option expired worthless)."]
+    assert tj.is_open(db.get_journal_trade(1))
+
+    # ... and 0, once typed, closes it:  0 - 8,590 = -8,590, all of it lost.
+    at.number_input(key="jclose_price_1").set_value(0.0)
+    at = at.button(key="jclose_save_1").click().run()
+    closed = db.get_journal_trade(1)
+    assert (closed["exit_price"], closed["exit_reason"]) == (0.0, "Expired")
+    assert tj.profit(closed) == -8590.0
 
 
 def test_the_page_keeps_practice_and_real_summaries_apart():

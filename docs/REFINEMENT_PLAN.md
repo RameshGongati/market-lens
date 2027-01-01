@@ -461,7 +461,7 @@ the old code.
 | 3 | Trade journal | **DONE for bought stock options** (2026-12-31), see "Trade Journal Page" below |
 | 4 | IV rank or percentile per stock | PENDING. No IV history is stored, so daily collection has to start first |
 | 5 | Open-interest view: OI change, put-call ratio, highest-OI strikes | PENDING. The live chain fetch returns OI and volume per strike; nothing aggregates it or keeps the previous day |
-| 6 | Expiry-week and F&O-ban warnings | PENDING. The Options Trade Lab flags a near expiry for one idea; no F&O-ban data is fetched |
+| 6 | Expiry-week and F&O-ban warnings | **DONE** (2027-01-01), see "F&O Ban and Expiry-Week Warnings" below. Market-wide position limit percentages and "close to ban" lists are not built |
 | 7 | Liquidity check on the chosen strike | PARTIAL. The Options Trade Lab flags a bid/ask spread above 10%; there is no OI or volume threshold and nothing outside the Lab |
 | 8 | Scanner-to-option link suggesting strike and expiry | PENDING |
 | 9 | Multi-timeframe confirmation | PENDING. Roadmap Phase 3 (#17 to #20) |
@@ -560,6 +560,47 @@ Options pending task 3. `feature/simplify-app`, not yet committed.
   100%, total +3,400. Practice summary: 1 closed, 0%, total -5,220.
 - **Not built:** live profit on open trades, partial exits, selling options,
   multi-leg trades, share trades, broker import, order placement.
+
+### F&O Ban and Expiry-Week Warnings (DONE — 2027-01-01)
+
+Options pending task 6. `feature/simplify-app`, not yet committed.
+
+- **NSE's file, checked before building** (app's own NSE session, archive
+  host `nsearchives.nseindia.in`): `/content/fo/fo_secban.csv` and the dated
+  `/archives/fo/sec_ban/fo_secban_DDMMYYYY.csv` both answer 200 `text/csv`.
+  Line 1 is `Securities in Ban For Trade Date 04-JAN-2027:`, then `1,SAIL`.
+  An empty list is `Securities in Ban For Trade Date 17-NOV-2026: NIL`. A
+  dated file that does not exist answers 404 with an HTML page. NSE replaces
+  the current file on the evening before the date it names: 17:39 to 23:50
+  IST over 34 files (16 Nov 2026 to 4 Jan 2027). SAIL was the only stock in
+  the ban for 1 Jan 2027 (dated file) and for 4 Jan 2027.
+- **Code.** `data/nse_fno_ban.py` (reader, cache, the three answers),
+  `analysis/expiry_week.py` (pure), `ban_tag` in `ui/components/panels.py`,
+  and the surfaces: `ui/components/option_sizing.py`,
+  `ui/pages/analysis_results.py`, `ui/pages/market_overview.py`,
+  `alerts/telegram.py`, `alert_monitor.py`. `run_scan` in
+  `ui/pages/dashboard.py` fetches the list. Tests: `tests/test_fno_ban.py`,
+  and `tests/conftest.py` keeps all tests off NSE for it.
+- **Rules.** In ban, not in ban, not checked. Only a valid list for today's
+  session or, after the close, the next trading day counts; everything else
+  is "not checked". No network on page load. Nothing stored in a scan.
+- **Expiry.** Last Tuesday, or the previous trading day when that is a
+  holiday: January 2027 gives Mon 25 Jan. The rule matched NSE's live chain
+  for SAIL, M&M and RELIANCE on 2027-01-01 (25 Jan, 23 Feb, 30 Mar 2027).
+  Expiry week is 7 calendar days or fewer.
+- **Seen on 2027-01-01/02 on a temporary copy of the app data.** The saved
+  scan opened with "F&O ban list not checked: it has not been loaded yet."
+  and no tag. After running the F&O scan (224 stocks): "F&O ban list for 04
+  Jan 2027: 1 stock listed here is in ban (SAIL)." and a BAN tag beside
+  SAIL's SELL. SAIL's Trade Plan tab showed the red warning above the size,
+  and after Load options the size was still there: 145 PE at 1.75 x 4,700 =
+  8,225 a lot against a 10,000 limit, 1 lot.
+- **Journal close form (same change set).** The form opened at price 0 and
+  reason "Target 1", so a stray click saved a total loss marked as a target
+  hit. Both now start empty and the close is refused until both are filled
+  in; a typed 0 is still accepted; the form stays open after a refusal.
+- **Not built:** market-wide position limit percentages, "close to ban"
+  lists, blocking or hiding stocks, and ban or expiry columns in the exports.
 
 ### Alerts Never Persist for Index Watchlists (PENDING)
 

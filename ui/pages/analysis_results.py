@@ -20,6 +20,7 @@ import html
 
 import streamlit as st
 
+from analysis.expiry_week import expiry_week, expiry_week_notice
 from analysis.trade_plan import (
     ROOM_NONE_NOTE,
     plan_of,
@@ -27,9 +28,18 @@ from analysis.trade_plan import (
     room_text,
     setup_row,
 )
+from data.nse_fno_ban import (
+    IN_BAN,
+    ban_info,
+    ban_summary,
+    ban_title,
+    current_ban_list,
+)
+from data.nse_lot_sizes import load_lot_sizes
 from storage.database import save_latest_analysis_snapshot
 from ui.components.stock_card import build_detail_url
 from ui.components.panels import (
+    ban_tag,
     bias_pill,
     page_slice,
     pagination_bar,
@@ -48,6 +58,7 @@ from ui.pages.dashboard import (
 )
 from utils.helpers import get_company_name
 from utils.logger import get_logger
+from utils.market_hours import get_current_ist_time
 
 logger = get_logger(__name__)
 
@@ -153,7 +164,34 @@ def render_analysis_results() -> None:
     spacer(12)
 
     with st.container(border=True):
+        _render_options_notices(results)
         _render_ranked_table(results)
+
+
+def _render_options_notices(results: dict[str, dict]) -> None:
+    """The F&O ban line and the expiry-week notice above the results table.
+
+    Both are looked up NOW, from the ban list on disk and today's date, and
+    neither is read from the scan: a saved scan opened next week shows next
+    week's ban. No network here (a page load never fetches). Nothing is
+    drawn for a scan with no stock that has listed options.
+
+    - One line says how many of the scanned stocks are in ban and for which
+      date, or that the list was not checked.
+    - In expiry week, ONE notice gives the expiry date and the physical
+      settlement reminder, instead of a mark on every row.
+    """
+    ban_view = current_ban_list()
+    line = ban_summary(list(results), ban_view)
+    if not line:
+        return
+    if not ban_view["checked"]:
+        # A page load never fetches. Say where the list comes from.
+        line += " It is loaded when the analysis is run."
+    notice = expiry_week_notice(expiry_week(get_current_ist_time().date()))
+    if notice:
+        st.warning(notice, icon=":material/event_busy:")
+    st.caption(line)
 
 
 def _now_label() -> str:
@@ -332,6 +370,14 @@ def _render_summary_cards(results: dict[str, dict]) -> None:
                   tone="bullish" if quality == "High" else "warning")
 
 
+def _ban_tag_for(symbol: str, ban_view: dict, lots_table: dict) -> str:
+    """The BAN tag for a stock in the F&O ban, "" for every other stock."""
+    info = ban_info(symbol, ban_view, lots_table)
+    if info is None or info["state"] != IN_BAN:
+        return ""
+    return ban_tag(ban_title(info))
+
+
 def _row_data(results: dict[str, dict]) -> list[dict]:
     """One row per scanned stock — including those with no zones.
 
@@ -490,6 +536,12 @@ def _render_ranked_table(results: dict[str, dict]) -> None:
     start, end = page_slice(len(rows), "ar", default_size=20)
     window = rows[start:end]
 
+    # Read once for the whole table, from local files: the ban list on disk
+    # and today's cached lot table. The tag is drawn beside the Action and
+    # changes neither the Action nor the order of the rows.
+    ban_view = current_ban_list()
+    lots_table = load_lot_sizes(cache_only=True)
+
     headers = ["#", "Stock", "Price", "Trend", "Zone", "Zone Status",
                "ODD", "Strength", "Confirmation", "Entry", "Stop Loss",
                "Target 1", "RR (Min)", "Action", "View"]
@@ -540,7 +592,9 @@ def _render_ranked_table(results: dict[str, dict]) -> None:
             bias_pill(str(r["strength"]), _strength_tone(str(r["strength"]))),
             bias_pill(r["confirmation"], conf_tone),
             *_plan_cells(r["plan"]),
-            bias_pill(act, {"BUY": "bullish", "SELL": "bearish"}.get(act, "warning")),
+            "<span style='white-space:nowrap;'>"
+            + bias_pill(act, {"BUY": "bullish", "SELL": "bearish"}.get(act, "warning"))
+            + _ban_tag_for(r["symbol"], ban_view, lots_table) + "</span>",
             view,
         ]
         body += f"<tr style='background:{row_bg};'>" + "".join(

@@ -12,7 +12,7 @@ A separate **Chart Pattern Scanner** sits alongside the GTF engine — triangles
 - **Storage:** SQLite (`~/.market-lens/market_lens.db`, 9 tables) for watchlists, analysis results, alerts, notes, the last-scan snapshot, the pattern-scan and gap-scan caches and the trade journal; JSON (`~/.market-lens/user_preferences.json`) for preferences
 - **Alerts:** Telegram Bot API, config in `config/alert_config.json` (gitignored — holds the bot token)
 - **Export:** openpyxl (Excel), reportlab (PDF)
-- **Tests:** pytest (819 tests across 38 files)
+- **Tests:** pytest (878 tests across 39 files)
 - **Dependency note:** `jugaad-data` is installed in the venv but MISSING from `requirements.txt` — a fresh `pip install -r requirements.txt` breaks the Jugaad source. Research-only deps (matplotlib, mplfinance, python-docx) live in `requirements-research.txt` and are NOT needed to run the app
 
 ## Repo Structure
@@ -54,8 +54,18 @@ analysis/
                                 #   size into the entry; summarise(trades, practice) never mixes
                                 #   practice with real and says "Too few trades to judge yet" under
                                 #   20 closed (MIN_TRADES_TO_JUDGE). Also the entry/exit checks
-                                #   (exit before entry refused), the expiry caution and the CSV.
+                                #   (exit before entry refused; an EMPTY price or reason is not
+                                #   an exit, a typed 0 is), the expiry caution and the CSV.
                                 #   See Gotcha 38
+  expiry_week.py                # Pure. Monthly stock-option expiry = last Tuesday, moved to
+                                #   the previous trading day when that is a holiday (Jan 2027:
+                                #   Mon 25 Jan, because Tue 26 Jan is Republic Day). A year with
+                                #   no holiday list gives an "expected" date. Expiry week = 7
+                                #   calendar days or fewer (PHYSICAL_SETTLEMENT_DAYS). Owns the
+                                #   expiry sentence and the physical settlement reminder used by
+                                #   the scan results and the Telegram alert. It is also how the
+                                #   alert path reaches that constant: alerts/ may not name the
+                                #   sizing module (Gotcha 39)
   short_term.py                 # Legacy single-axis module; only _compute_rsi still used (chart RSI subplot)
   long_term.py, intraday.py     # Legacy single-axis modules — no importers, kept pending review
   zone_engine/                  # Core GTF engine (all zone detection lives here)
@@ -85,7 +95,11 @@ analysis/
     double_patterns.py          #   Double top / double bottom
 alerts/
   telegram.py                   # Telegram delivery + HTML message formatting (zone alerts carry
-                                #   the trade plan, or the reason there is none)
+                                #   the trade plan, or the reason there is none). For a stock with
+                                #   listed options a zone alert also carries an F&O ban line (in
+                                #   ban, or "not checked"; nothing when not in ban) and an expiry
+                                #   line in expiry week. Neither stops the alert; both are escaped
+                                #   ("F&O" is not valid HTML as it stands)
   zone_alert_checker.py         # Scans cached results for zone-proximity matches
   manager.py                    # check_and_trigger_alerts: writes signal rows to the alerts table
                                 #   (needs a real stock_id, so index/F&O scans never persist)
@@ -106,7 +120,9 @@ alert_monitor.py                # Standalone background monitor (runs outside St
                                 #   it owns (history/guards/registry) by re-read + merge —
                                 #   never writes back its cycle-start config snapshot; warns
                                 #   at start when _NSE_HOLIDAYS lacks the current year; tidies
-                                #   zone alert history daily (ZONE_ALERT_RETENTION_DAYS = 10)
+                                #   zone alert history daily (ZONE_ALERT_RETENTION_DAYS = 10).
+                                #   Asks for the F&O ban list at most once per cycle and only
+                                #   when the cached one is not current (upgrade=False)
 config/
   trading_config.py             # Two-axis model: trading types, strategies, enhancers, timeframes
   preferences.py                # JSON persistence with legacy migration; restored at launch (Gotcha 14).
@@ -165,6 +181,16 @@ data/
                                 #   one IST calendar day (~/.market-lens/lot_sizes, redirectable
                                 #   for tests). A blank month or unknown symbol is None, never
                                 #   filled from another month
+  nse_fno_ban.py                # NSE's "securities in ban period" list (nsearchives
+                                #   .../content/fo/fo_secban.csv, dated copies under
+                                #   /archives/fo/sec_ban/). THREE answers only: IN_BAN, NOT_IN_BAN,
+                                #   NOT_CHECKED; anything short of a valid list for the right date
+                                #   is NOT_CHECKED. The list applies to the trade date the FILE
+                                #   names. current_ban_list() reads the disk cache (pages, no
+                                #   network); refresh_ban_list() is the only fetch (scan, "Load
+                                #   options", monitor). Never raises, 12s budget, cache in
+                                #   ~/.market-lens/fno_ban (redirectable). Never written to an
+                                #   analysis result or the saved scan. See Gotcha 39
   nse_options.py                # Live NSE option chain via the app's own host-resolving session
                                 #   (data.nse_indices, NOT jugaad's broken NSELive) — EXPLICIT
                                 #   fetch only, 20s thread budget / 8s per request, IV==0 treated
@@ -183,7 +209,8 @@ data/
   predefined_watchlists.json    # NIFTY50, BANKNIFTY, F&O index watchlists
 ui/
   components/panels.py          # Shared surfaces: stat_card, filter_chip, kv_row,
-                                #   page_title, panel_head, bias_pill,
+                                #   page_title, panel_head, bias_pill, ban_tag (the red "BAN"
+                                #   tag, date on hover),
                                 #   scan_progress (5 styles), page_slice/pagination_bar, SVG icons.
                                 #   Pagination keeps {key}_size / {key}_page as PLAIN session
                                 #   values and uses callbacks, never st.rerun() (Gotcha 29)
@@ -194,7 +221,9 @@ ui/
                                 #   Each Trade Plan panel leaves an EMPTY "Position Size" row that
                                 #   is filled after the Trade Plan tab has sized the option
   components/option_sizing.py   # Options Position Size section under the plan on the Trade Plan
-                                #   tab: "Load options" button (the only fetch), expiry/strike
+                                #   tab. A stock in the F&O ban gets a red warning ABOVE the size
+                                #   (the size and the lots are unchanged); "not checked" is a
+                                #   caption. "Load options" button (the only fetch), expiry/strike
                                 #   pickers, the size, the estimated loss at the stop loss, the
                                 #   estimated result at Target 1 (losses in the warning colour),
                                 #   the break-even at expiry and the notes. Picks and the chain
@@ -218,12 +247,14 @@ ui/
   components/alerts_toggle.py   # DEAD CODE — no caller; alerts_on flag is live but has no
                                 #   sidebar UI to set it
   pages/dashboard.py            # Scan engine (run_scan, scan_context) + shared helpers.
-                                #   NOT a page — see Gotcha 22
+                                #   NOT a page — see Gotcha 22. run_scan asks for the F&O ban
+                                #   list (refresh_ban_list) and writes nothing about it to results
   pages/market_overview.py      # Dashboard landing page (global cues card, option-index
                                 #   overview, scan overview, heatmap widget, movers, top
                                 #   opportunities, quick tools). Best Long / Best Short / Top
                                 #   Opportunities rank by Action, ODD, Target 1 not blocked,
-                                #   nearness to the entry (% of price), then symbol.
+                                #   nearness to the entry (% of price), then symbol. A stock in
+                                #   the F&O ban gets a BAN tag there; the ranking is unchanged.
                                 #   Five panels are preference-gated (Settings > Dashboard
                                 #   Content); disabled panels fetch NOTHING (movers build no
                                 #   quote universe, a hidden cues card makes no Yahoo batch), and
@@ -235,7 +266,11 @@ ui/
   pages/analysis_results.py     # Scan results: cards, filters, ranked table (with Entry, Stop
                                 #   Loss, Target 1; RR (Min) = room to opposing zone), View links.
                                 #   One zone per row: every zone column comes from setup_row;
-                                #   executes the scan and saves the latest_analysis_snapshot
+                                #   executes the scan and saves the latest_analysis_snapshot.
+                                #   Above the table: one line on the F&O ban (how many scanned
+                                #   stocks, which date, or "not checked") and, in expiry week,
+                                #   ONE notice. A BAN tag sits beside the Action. All looked up
+                                #   when drawn, never read from the scan
   pages/alerts_page.py          # Zone-proximity matches + Telegram alert history.
                                 #   "Clear past alerts" (confirm step) permanently deletes zone
                                 #   alert records from before today via clear_old_zone_alerts;
@@ -258,7 +293,9 @@ ui/
                                 #   edit / delete (confirm step) / add by hand, CSV download with a
                                 #   money-figures note. Fetches NO prices. Every button acts through
                                 #   a callback and the outcome is shown at page level (Gotchas 29,
-                                #   30). No logging. Replaced placeholders.py, which is deleted
+                                #   30). No logging. Replaced placeholders.py, which is deleted.
+                                #   The close form starts with price and reason EMPTY and is
+                                #   refused until both are filled in (a typed 0 is allowed)
   pages/research_page.py        # Market Lens Research Engine (Findings, Trade Candidates,
                                 #   Run Research placeholder, Engine Config, Validation History).
                                 #   Reads ONLY research_engine.store/importer — never harness
@@ -302,13 +339,17 @@ utils/
                                 #   put in Paragraph markup ("M&M" printed as "M&M;" otherwise)
   market_hours.py               # NSE market hours, holidays (2024-2027, fetched from NSE's
                                 #   holiday-master API 2026-12-31), countdown.
-                                #   has_holidays_for_year feeds the monitor's staleness warning
+                                #   has_holidays_for_year feeds the monitor's staleness warning.
+                                #   Also next_trading_day, is_after_close and the ONE copy of
+                                #   last_tuesday_of_month (the research engine re-uses it)
   system_info.py                # App-dir disk footprint + cache clearing
   logger.py                     # File + console logging
 watchlist/manager.py            # Business-rule layer over DB (limits, uniqueness)
 watchlist/models.py             # Watchlist & Stock dataclasses
-tests/                          # 38 test files, 819 tests (+ pdf_reader.py, a stdlib
-                                #   PDF text reader the export tests share)
+tests/                          # 39 test files, 878 tests (+ pdf_reader.py, a stdlib
+                                #   PDF text reader the export tests share, and conftest.py,
+                                #   which keeps EVERY test off NSE's ban list and out of the
+                                #   real ban-list and lot-size caches)
 ```
 
 ## Running Locally
@@ -402,7 +443,7 @@ A market/sector heatmap dashboard: 20 index/sector groups (`data/market_heatmap.
 
 ## Next Pending Rules
 
-Phase 1 is complete. In Phase 2, M1 (entry/stop loss/targets) and M7 (ATR buffer) are done in `analysis/trade_plan.py`; M29's Type 2/3 entry mechanics and M50 remain. In Phase 6, M31 position sizing is done for BOUGHT STOCK OPTIONS only (`analysis/position_size.py`); sizing for shares, selling options and multi-leg positions are not built. The trade journal for bought stock options is built (`analysis/trade_journal.py`, Gotcha 38); live profit on open trades, partial exits and broker import are not.
+Phase 1 is complete. In Phase 2, M1 (entry/stop loss/targets) and M7 (ATR buffer) are done in `analysis/trade_plan.py`; M29's Type 2/3 entry mechanics and M50 remain. In Phase 6, M31 position sizing is done for BOUGHT STOCK OPTIONS only (`analysis/position_size.py`); sizing for shares, selling options and multi-leg positions are not built. The trade journal for bought stock options is built (`analysis/trade_journal.py`, Gotcha 38); live profit on open trades, partial exits and broker import are not. F&O ban and expiry-week warnings are built (`data/nse_fno_ban.py`, `analysis/expiry_week.py`, Gotcha 39); market-wide position limit percentages and "close to ban" lists are not.
 
 See `docs/requirements.md` for the cross-checked GTF roadmap (Phases 1-8) and `docs/REFINEMENT_PLAN.md` for the prioritized implementation plan.
 
@@ -485,6 +526,8 @@ After completing any task from `docs/requirements.md`, update both `docs/require
 37. **An option's lot size belongs to its expiry MONTH, and the trading money belongs to this machine.** Lot sizes are not in the option chain. They come only from NSE's market-lots file (`data/nse_lot_sizes.py`), which has one column per month because a revision rolls in by expiry: on 2026-12-28 INFY was 400 a lot for the December expiry and 500 for January. Always ask `lot_size_for(table, symbol, expiry)` with the chosen expiry; a blank cell means the stock has no contract that month and is returned as None, never copied from a neighbour. No lot size, no trading money, no trade plan or no usable price each give "no size" with a reason. Zero lots ("too big for your limit") is a real answer and is not one of those. The size is worked out on the Trade Plan tab only and returned to the page: never attach it to an analysis result, because that dict is what the exports, the saved scan and the Telegram alert are built from, and `tests/test_position_size.py` fails if an outward-facing module so much as names the setting. `analysis/position_size.py` and `ui/components/option_sizing.py` do not log at all.
 
 38. **A journal entry is a copy, not a link.** `journal_trades` has no foreign key to `stocks` or `watchlists` on purpose: deleting a watchlist cascades through `stocks` and must never take a trade with it. Every plan number (stock entry, stop loss, targets, zone, ODD score, timeframe, the premium shown, the suggested lots, the loss limit and risk %) is copied into the row when it is saved, so never re-derive one from a later scan or from today's settings — an edit judges `over_limit` against the row's OWN `loss_limit`. No Settings clear button touches the table; `tests/test_trade_journal.py` lists those buttons and fails when a new one appears, so add the new one there. A double click is stopped twice: the save callback acts only while its token is the open form's and unused, and `save_token` is UNIQUE in the table. Practice and real trades are never summed together: go through `of_kind` / `summarise(trades, practice)`, never over the raw list. Money stays on this machine: the three journal modules and the journal functions in `storage/database.py` do not log, nothing in `alerts/`, `alert_monitor.py`, `utils/export.py` or `utils/logger.py` may name the journal, and the only way out is the CSV the user downloads. The columns are called `loss_limit` and `risk_pct` because the position-size privacy test forbids the settings' own names in `storage/database.py`. Two Streamlit traps met here: the page's tab labels are fixed text, because a label carrying a count changes when a trade is closed and `st.tabs` then jumps back to its first tab; and AppTest files an expander that has an icon under `status`, not `expander`.
+
+39. **An F&O ban belongs to ONE trade date, and silence must never read as "not in ban".** NSE's list (`data/nse_fno_ban.py`) is a two-line text file, not a CSV: line 1 is `Securities in Ban For Trade Date 04-JAN-2027:`, then `1,SAIL`; an empty list is `... 17-NOV-2026: NIL` on line 1 alone. NSE replaces it on the evening BEFORE the date it names (17:39 to 23:50 IST over 34 files checked), so a list is current when its date is today's session or, after the close or on a non-trading day, the next trading day. Only a valid list for such a date gives "in ban" or "not in ban"; a missing, old, unreadable or odd file is "not checked" and the pages and the Telegram alert say so. A header with no stock and no `NIL` is a cut-off file, not an empty list. The ban is looked up when a page is drawn or an alert is written and is NEVER stored in an analysis result or the saved scan, so a scan reopened later shows that day's ban. Pages read the disk cache only (`current_ban_list`); the three fetches are the scan, "Load options" and the monitor (once per cycle, only when the cache is not current). After the close the cached list for today still applies but tomorrow's is wanted, so a scan asks again at most every 30 minutes. A stock without listed options shows no ban information at all (`ban_info` returns None; today's lot table decides, else the saved "F&O Stocks" list). The tag and the warning change nothing: not the Action, the order, the filters or the lots. Two traps: `alerts/*.py` and `alert_monitor.py` may not name the sizing module (the privacy test in `tests/test_position_size.py`), so the expiry rule reaches them through `analysis/expiry_week.py`; and `tests/conftest.py` switches the ban-list download off and moves its cache for every test, because a scan, "Load options" and the monitor would otherwise call NSE from tests that are about something else.
 
 ## Critical Instruction
 

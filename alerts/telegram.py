@@ -7,7 +7,11 @@ from typing import Any
 
 import requests
 
+from analysis.expiry_week import expiry_week_notice
 from analysis.trade_plan import TARGET1_R, room_text, timeframe_text
+from data.nse_fno_ban import (
+    BAN_RULE, IN_BAN, NOT_CHECKED, NOT_CHECKED_TEXT, ban_title,
+)
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -68,6 +72,8 @@ def format_zone_alert(
     distance_pct: float,
     trend: str = "",
     plan: dict[str, Any] | None = None,
+    ban: dict[str, Any] | None = None,
+    expiry: dict[str, Any] | None = None,
 ) -> str:
     """Build an HTML-formatted Telegram alert message for a zone approach.
 
@@ -76,6 +82,11 @@ def format_zone_alert(
     *plan* must already be matched to *zone* (``trade_plan.plan_for_zone``).
     Text from outside is escaped: Telegram parses the message as HTML, and
     symbols such as M&M are not valid HTML as they stand.
+
+    *ban* is the stock's F&O ban answer (``nse_fno_ban.ban_info``) and
+    *expiry* the expiry-week facts (``expiry_week.expiry_week``). Both are
+    for stocks with listed options only: pass None for any other stock and
+    no line is added. Neither ever stops the alert from being sent.
     """
     is_demand = zone.get("category", "demand") == "demand"
     icon = "\U0001f4c8" if is_demand else "\U0001f4c9"
@@ -102,8 +113,33 @@ def format_zone_alert(
         f"Distal: ₹{distal:,.2f}\n"
         f"{trend_line}\n"
         f"{_plan_lines(plan)}"
+        f"{_options_lines(ban, expiry)}"
         f"⏰ {timestamp}"
     )
+
+
+def _options_lines(ban: dict[str, Any] | None,
+                   expiry: dict[str, Any] | None) -> str:
+    """The F&O ban line and the expiry-week line, each only when it applies.
+
+    - In ban: the ban, its date and the rule.
+    - List not checked: one short line saying so, so silence is never read
+      as "not in ban".
+    - Not in ban: nothing.
+    - In expiry week: the expiry date and the physical settlement reminder.
+
+    Every line is escaped ("F&O" is not valid HTML as it stands).
+    """
+    lines = ""
+    if ban and ban.get("state") == IN_BAN:
+        lines += (f"⛔ <b>{html.escape(ban_title(ban), quote=False)}</b>: "
+                  f"{html.escape(BAN_RULE, quote=False)}\n")
+    elif ban and ban.get("state") == NOT_CHECKED:
+        lines += f"ℹ️ {html.escape(NOT_CHECKED_TEXT, quote=False)}.\n"
+    notice = expiry_week_notice(expiry)
+    if notice:
+        lines += f"⚠️ {html.escape(notice, quote=False)}\n"
+    return lines + "\n" if lines else ""
 
 
 def _plan_lines(plan: dict[str, Any] | None) -> str:

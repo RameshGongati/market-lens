@@ -70,6 +70,9 @@ from utils.helpers import format_inr
 from utils.market_hours import get_current_ist_time
 
 _FLASH = "journal_flash"            # ("success" | "warning" | "error", text)
+# Plain session value: the id of the trade whose close form was just refused,
+# so that form is drawn open on the next run (None when there is none).
+_CLOSE_OPEN = "journal_close_open"
 _SHOW_PRACTICE = "journal_show_practice"
 _MANUAL = "journal_manual_state"    # plain: {"token", "errors"}
 _EDIT_PICK = "journal_edit_pick"
@@ -139,7 +142,11 @@ def _close_trade(trade_id: int) -> None:
     errors = exit_errors(trade, **typed)
     if errors:
         _flash("error", f"{contract_label(trade)} was not closed. " + " ".join(errors))
+        # Leave this trade's close form open, so what is missing can be
+        # filled in without finding and reopening it.
+        st.session_state[_CLOSE_OPEN] = trade_id
         return
+    st.session_state.pop(_CLOSE_OPEN, None)
     update_journal_trade(trade_id, exit_fields(**typed))
     closed = get_journal_trade(trade_id)
     _flash("success",
@@ -424,20 +431,27 @@ def _render_open(trades: list[dict[str, Any]], today: dt.date,
                            f"({_money(trade.get('loss_limit'))}).")
             if trade.get("note"):
                 st.caption(f"Note: {trade['note']}")
-            with st.expander("Close this trade"):
+            with st.expander("Close this trade",
+                             expanded=st.session_state.get(_CLOSE_OPEN) == trade_id):
                 with st.form(f"jclose_form_{trade_id}", border=False):
                     c1, c2, c3, c4 = st.columns(4)
                     with c1:
+                        # Starts EMPTY, like the reason: a form that began
+                        # at 0 and "Target 1" saved a total loss marked as a
+                        # target hit when the button was pressed by mistake.
                         st.number_input(
                             "Price received per share (\u20b9)", min_value=0.0,
-                            step=0.05, format="%.2f", value=0.0,
+                            step=0.05, format="%.2f", value=None,
+                            placeholder="Type the price",
                             key=f"jclose_price_{trade_id}",
-                            help="0 is allowed: an option that expired worthless.")
+                            help="Type 0 for an option that expired worthless. "
+                                 "Left empty, the trade is not closed.")
                     with c2:
                         st.date_input("Date closed", value=today,
                                       key=f"jclose_date_{trade_id}")
                     with c3:
-                        st.selectbox("Reason", EXIT_REASONS,
+                        st.selectbox("Reason", EXIT_REASONS, index=None,
+                                     placeholder="Choose a reason",
                                      key=f"jclose_reason_{trade_id}")
                     with c4:
                         st.number_input(

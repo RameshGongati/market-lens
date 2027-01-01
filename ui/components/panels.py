@@ -939,3 +939,19 @@ def bias_pill(text: str, tone: Tone = "neutral") -> str:
         f"padding:2px 8px;font-size:0.72rem;font-weight:700;"
         f"white-space:nowrap;'>{html.escape(text)}</span>"
     )
+
+
+def ban_tag(title: str) -> str:
+    """The small red "BAN" tag for a stock in the F&O ban, as inline HTML.
+
+    *title* is the hover text ("In F&O ban for 04 Jan 2027"). The tag only
+    marks the stock: it sits beside the Action or the symbol and changes
+    neither. Newline-free, like every helper here (Gotcha 23).
+    """
+    return (
+        f"<span title='{html.escape(title, quote=True)}' "
+        f"style='display:inline-block;margin-left:5px;padding:1px 6px;"
+        f"border-radius:5px;border:1px solid #F1B5B0;background:#FDECEA;"
+        f"color:#B42318;font-size:0.62rem;font-weight:800;letter-spacing:0.4px;"
+        f"white-space:nowrap;vertical-align:middle;cursor:help;'>BAN</span>"
+    )

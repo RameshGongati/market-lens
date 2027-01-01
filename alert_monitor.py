@@ -16,6 +16,7 @@ import time
 from datetime import date, datetime, timedelta
 
 from analysis.demand_supply import DemandSupplyAnalysis
+from analysis.expiry_week import expiry_week
 from analysis.trade_plan import build_trade_plan, plan_for_zone
 from alerts import gap_alerts
 from alerts.telegram import format_zone_alert, send_to_all_recipients
@@ -27,6 +28,8 @@ from config.alert_settings import (
 from data.manager import (
     DataSourceManager, fetch_for_trading_type, plan_timeframe,
 )
+from data.nse_fno_ban import ban_info, refresh_ban_list
+from data.nse_lot_sizes import load_lot_sizes
 from utils.helpers import get_nse_batch_stocks, load_predefined_watchlists
 from utils.market_hours import (
     get_current_ist_time, has_holidays_for_year, is_market_open, is_trading_day,
@@ -175,6 +178,15 @@ def _run_cycle(config: dict) -> int:
 
     _log(f"Checking {len(symbols)} stocks...")
 
+    # F&O ban list and expiry week, for the lines they add to an alert. They
+    # never decide whether an alert is sent. The ban list is asked for at
+    # most once per cycle, here, and only when the cached one is not current
+    # (upgrade=False); it never raises, and a list that could not be read
+    # makes the alert say "not checked". The lots table is a local file.
+    ban_view = refresh_ban_list(upgrade=False)
+    lots_table = load_lot_sizes(cache_only=True)
+    expiry_info = expiry_week(get_current_ist_time().date())
+
     ds = DataSourceManager()
     ds.switch_source("Yahoo Finance")
     analyser = DemandSupplyAnalysis()
@@ -227,11 +239,16 @@ def _run_cycle(config: dict) -> int:
                 if _check_cooldown(symbol, proximal, cooldown, history):
                     continue
 
+                # None for a stock without listed options: such an alert
+                # carries neither the ban line nor the expiry line.
+                ban = ban_info(symbol, ban_view, lots_table)
                 msg = format_zone_alert(
                     symbol, price, zone,
                     distance_pct=round(max(distance, 0), 2),
                     trend=trend,
                     plan=plan_for_zone(plan, zone),
+                    ban=ban,
+                    expiry=expiry_info if ban is not None else None,
                 )
                 result_send = send_to_all_recipients(bot_token, recipients, msg)
                 if result_send["sent"]:

@@ -30,6 +30,7 @@ from data.manager import (
     interval_display_label,
     plan_timeframe,
 )
+from data.nse_fno_ban import refresh_ban_list
 from storage.database import get_all_alerts, save_analysis_result
 from ui.components.panels import scan_progress
 from ui.components.stock_card import render_stock_card
@@ -364,6 +365,13 @@ def run_scan(ctx: dict) -> dict[str, dict] | None:
     except Exception as exc:
         st.error(f"Could not connect to {source_name}: {exc}")
         return None
+
+    # A scan is one of the three moments the F&O ban list is fetched (with
+    # "Load options" and the alert monitor). It is asked for only when the
+    # cached list should be replaced, it never raises, and NOTHING about it
+    # is written into the results: the pages look the ban up when they draw,
+    # so a scan reopened later shows the ban of that day, not of this one.
+    refresh_ban_list()
 
     # Fetch timeframe is driven entirely by the trading type via
     # get_timeframe(trading_type) / fetch_for_trading_type (see the loop below).

@@ -264,8 +264,9 @@ Three layers, each with one job:
   reason, by buy or sell plan and by ODD score, for ONE kind of trade
   (practice or real, never both) and adds "Too few trades to judge yet" under
   20 closed trades. It also owns the entry and exit checks (an exit date
-  before the entry date is refused; a price received of 0 is allowed, for an
-  option that expired worthless), the 7-day expiry caution and the CSV.
+  before the entry date is refused; a price received of 0 is allowed when
+  typed, for an option that expired worthless, but an empty price or an
+  empty reason is not an exit), the 7-day expiry caution and the CSV.
 - **`storage/database.py` — the `journal_trades` table.** One row per trade,
   open until it has an exit. No foreign key (see Storage).
 - **Two UI surfaces.** `ui/components/journal_add.py` is the "Add to journal"
@@ -291,6 +292,52 @@ Design rules that must hold:
 - **Callbacks, not reruns.** Every button records its outcome in a plain
   session value and the page draws it at full width on the next run
   (Gotchas 29 and 30).
+- **A stray click closes nothing.** The close form starts with the price and
+  the reason empty and is refused until both are filled in; it stays open
+  after a refusal.
+
+### F&O Ban and Expiry-Week Warnings (`data/nse_fno_ban.py`, `analysis/expiry_week.py`)
+
+Two warnings for option buyers. Neither changes a trade plan, a size, a
+zone, an Action, a sort order, a filter or whether an alert is sent.
+
+- **`data/nse_fno_ban.py` - the ban list.** NSE's "securities in ban period"
+  file, through the app's own session on the archive host:
+  `/content/fo/fo_secban.csv` (current) and
+  `/archives/fo/sec_ban/fo_secban_DDMMYYYY.csv` (one per trade date). Line 1
+  names the trade date, then one `serial,SYMBOL` line per stock; an empty
+  list is `... Trade Date 17-NOV-2026: NIL`. The parser is strict: anything
+  else is not a ban list.
+- **Three answers.** `IN_BAN`, `NOT_IN_BAN`, `NOT_CHECKED`. The list applies
+  to the date the file names, and is current when that date is today's
+  session or, after the close or on a non-trading day, the next trading day
+  (`utils/market_hours.py`). A missing, stale, unreadable or unexpected list
+  is `NOT_CHECKED`, never `NOT_IN_BAN`.
+- **Cache and fetch.** `current_ban_list()` reads
+  `~/.market-lens/fno_ban/fo_secban.json` and is what pages call: no network
+  on page load. `refresh_ban_list()` is the only fetch, called when a scan
+  runs, when "Load options" is pressed, and once per alert-monitor cycle
+  (only when the cache is not current). It never raises and has a 12 second
+  budget.
+- **Looked up, not stored.** Nothing about the ban is written to an analysis
+  result or the saved scan. Every surface asks when it draws, so a scan
+  reopened later shows that day's ban or "not checked".
+- **`analysis/expiry_week.py` - the expiry.** Pure. The monthly stock-option
+  expiry is the last Tuesday of the month, moved to the previous trading day
+  when that is a holiday (January 2027: Mon 25 Jan). A year with no holiday
+  list gives an "expected" date. Expiry week is 7 calendar days or fewer,
+  the existing `PHYSICAL_SETTLEMENT_DAYS`. `last_tuesday_of_month` lives in
+  `utils/market_hours.py`; the research engine re-uses that one copy, and
+  the alert path never imports `research_engine`.
+
+Where they show, for stocks with listed options only:
+
+| Surface | F&O ban | Expiry week |
+|---------|---------|-------------|
+| Trade Plan tab | Red warning above the options size; the size and the lots are unchanged. A caption when not checked | The size's own note, from the chosen contract's expiry |
+| Scan results | "BAN" tag beside the Action (date on hover); one line above the table with the count and the date, or "not checked" | One notice above the table |
+| Best Long, Best Short, Top Opportunities | "BAN" tag beside the symbol or the Action | - |
+| Telegram zone alert | A ban line when in ban; one short line when not checked | An expiry line |
 
 ### Data Layer (`data/`)
 
@@ -404,7 +451,9 @@ Central vocabulary for the two-axis model:
 Telegram zone-proximity notifications, configured on the Settings page.
 
 - `alerts/telegram.py` — Bot API delivery (`sendMessage`, HTML parse mode) plus
-  message formatting for zone alerts and the connectivity test
+  message formatting for zone alerts and the connectivity test. A zone alert
+  for a stock with listed options also carries the F&O ban line and, in
+  expiry week, the expiry line (see *F&O Ban and Expiry-Week Warnings*)
 - `alerts/zone_alert_checker.py` — scans cached analysis results for zones within
   the configured proximity, honouring the min-score and zone-type filters. It
   sends nothing itself — callers render/deliver
@@ -421,7 +470,9 @@ Telegram zone-proximity notifications, configured on the Settings page.
   the other. Checks every 5 minutes during market hours and sleeps outside them.
   Single-instance guard via `fcntl.flock` on `~/.market-lens/alert_monitor.lock`.
   Three cooldown modes: once-per-zone-per-day, every-approach, once-per-zone-ever.
-  Sent history is flushed to `config/alert_config.json` per alert, not per cycle
+  Sent history is flushed to `config/alert_config.json` per alert, not per cycle.
+  Each cycle asks for the F&O ban list at most once, and only when the cached
+  list is not current; a stock in ban is still alerted, with the ban line
 
 ### Storage (`storage/database.py`)
 
@@ -559,7 +610,17 @@ GTF methodology rules are identified by M-numbers (M1 through M74+). Each rule i
 
 ## Testing Strategy
 
-**528 tests** across 24 files:
+**878 tests** across 39 files (as of 2027-01-01). The tables below describe
+the older files and are not a complete list:
+
+| File | Tests | What It Validates |
+|------|-------|-------------------|
+| `test_fno_ban.py` | 56 | F&O ban list parsing (one stock, several, NIL, an HTML page, wrong or missing date), the three answers, which date applies (weekend and holiday), cache refresh, the download through a hand-made NSE session, monthly expiry and expiry week, the Telegram lines (HTML validity with M&M), the monitor, and the pages (tag, lines, a saved scan reopened later) |
+
+`tests/conftest.py` keeps every test off NSE's ban list and out of the real
+ban-list and lot-size caches.
+
+Earlier additions:
 
 | File | Tests | What It Validates |
 |------|-------|-------------------|

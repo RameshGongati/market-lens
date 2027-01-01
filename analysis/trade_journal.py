@@ -279,12 +279,18 @@ def exit_errors(trade: dict[str, Any], *, exit_price: Any, exit_date: Any,
                 exit_reason: Any, charges: Any = None) -> list[str]:
     """What is wrong with an exit as typed; an empty list when it can be saved.
 
-    A price received of 0 is allowed: that is an option that expired
-    worthless. An exit date before the entry date is refused.
+    A price received of 0 is allowed WHEN TYPED: that is an option that
+    expired worthless. A price left empty is not 0, it is missing, and the
+    reason has to be chosen too: the close form starts with both empty, so
+    that pressing "Close trade" by mistake cannot record a total loss. An
+    exit date before the entry date is refused.
     """
     errors = []
     price = _number(exit_price)
-    if price is None or price < 0:
+    if exit_price in (None, ""):
+        errors.append("Type the price received per share (0 if the option "
+                      "expired worthless).")
+    elif price is None or price < 0:
         errors.append("The price received must be 0 or more.")
     sold = as_date(exit_date)
     bought = as_date(trade.get("entry_date"))

@@ -27,6 +27,9 @@ import numpy as np
 import pandas as pd
 
 from analysis.zone_engine.patterns import detect_zones  # read-only
+from utils.market_hours import (
+    last_tuesday_of_month as _last_tuesday_of_month,
+)
 
 # ---------------------------------------------------------------- constants
 MONTHS = {m.lower(): i for i, m in enumerate(calendar.month_name) if m}
@@ -295,12 +298,12 @@ def parse_smart_text(text: str, default_year: int | None = None) -> tuple[dict, 
 # ============================================================ expiry handling
 def last_tuesday_of_month(year: int, month: int) -> dt.date:
     """NSE monthly F&O expiry day (last Tuesday, post-Sep-2025 regime),
-    NOT holiday-adjusted — callers must present it as an unverified suggestion."""
-    last_day = calendar.monthrange(year, month)[1]
-    d = dt.date(year, month, last_day)
-    while d.weekday() != 1:  # Tuesday
-        d -= dt.timedelta(days=1)
-    return d
+    NOT holiday-adjusted — callers must present it as an unverified suggestion.
+
+    The rule itself is ``utils.market_hours.last_tuesday_of_month`` (one
+    copy, shared with the expiry-week warnings); this name is kept because
+    the Trade Lab and its tests call it here."""
+    return _last_tuesday_of_month(year, month)
 
 
 def resolve_expiry(expiry_month: int | None, year: int,

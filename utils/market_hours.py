@@ -1,5 +1,6 @@
 """Market hours utilities for NSE/BSE Indian equity markets."""
 
+import calendar
 from datetime import date, datetime, time, timedelta
 
 import pytz
@@ -69,6 +70,46 @@ def is_trading_day(dt: datetime | None = None) -> bool:
         return False
     date_str = dt.strftime("%Y-%m-%d")
     return date_str not in _NSE_HOLIDAYS
+
+
+def is_after_close(dt: datetime | None = None) -> bool:
+    """True on a trading day once the 15:30 close has passed.
+
+    False all day on a weekend or a holiday: there was no session to close.
+    """
+    if dt is None:
+        dt = get_current_ist_time()
+    return is_trading_day(dt) and dt.time().replace(tzinfo=None) > _MARKET_CLOSE
+
+
+def next_trading_day(after: date) -> date:
+    """The first trading day strictly AFTER *after*.
+
+    Skips weekends and the NSE holidays in the table. Bounded at 15 days so
+    a gap in the table can never spin; a year the table does not cover is
+    walked on weekdays only, which the callers report as "expected".
+    """
+    day = after + timedelta(days=1)
+    for _ in range(15):
+        if is_trading_day(day):
+            return day
+        day += timedelta(days=1)
+    return day
+
+
+def last_tuesday_of_month(year: int, month: int) -> date:
+    """The last Tuesday of a month: NSE's monthly F&O expiry day.
+
+    The rule since September 2025. NOT holiday-adjusted: when that Tuesday
+    is a holiday the expiry moves to the previous trading day, which is
+    ``analysis.expiry_week.monthly_expiry``'s job. Lives here, not in the
+    research engine, so the alert path can use it without importing
+    ``research_engine``.
+    """
+    day = date(year, month, calendar.monthrange(year, month)[1])
+    while day.weekday() != 1:  # Tuesday
+        day -= timedelta(days=1)
+    return day
 
 
 def last_completed_session(dt: datetime | None = None) -> date:

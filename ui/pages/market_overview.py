@@ -34,10 +34,13 @@ from analysis.trade_plan import (
 )
 from data import market_heatmap as mh
 from data.market_indices import INDEX_TICKERS, fetch_all_indices, fetch_index_snapshot, market_bias
+from data.nse_fno_ban import IN_BAN, ban_info, ban_title, current_ban_list
+from data.nse_lot_sizes import load_lot_sizes
 from config.preferences import load_preferences
 from ui.components.stock_card import build_detail_url
 from storage.database import get_all_alerts
 from ui.components.panels import (
+    ban_tag,
     bias_pill,
     kv_row,
     page_title,
@@ -494,6 +497,18 @@ def _render_indices_overview(indices: list[dict]) -> None:
                     st.markdown(tile, unsafe_allow_html=True)
 
 
+def _ban_tag_for(symbol: str, ban_view: dict, lots_table: dict) -> str:
+    """The BAN tag for a stock in the F&O ban, "" for every other stock.
+
+    The tag marks the stock and nothing else: Best Long, Best Short and Top
+    Opportunities keep their stocks, their order and their Action.
+    """
+    info = ban_info(symbol, ban_view, lots_table)
+    if info is None or info["state"] != IN_BAN:
+        return ""
+    return ban_tag(ban_title(info))
+
+
 def _render_scan_overview(results: dict[str, dict]) -> None:
     """Latest scan breadth, leaders and zone states, with no market quotes."""
     with st.container(border=True):
@@ -517,15 +532,21 @@ def _render_scan_overview(results: dict[str, dict]) -> None:
             (leader_left, "Best Long", _best_by_bias(results, "bullish"), "#16794A"),
             (leader_right, "Best Short", _best_by_bias(results, "bearish"), "#C23B33"),
         ]
+        # The ban list on disk, read once (no network on a page load). A
+        # stock in the F&O ban keeps its place in the list and gets a tag.
+        ban_view = current_ban_list()
+        lots_table = load_lot_sizes(cache_only=True)
         for column, label, symbols, colour in leaders:
             with column:
-                text = ", ".join(symbols) if symbols else "None in this scan"
+                text = ", ".join(
+                    html.escape(symbol) + _ban_tag_for(symbol, ban_view, lots_table)
+                    for symbol in symbols) if symbols else "None in this scan"
                 st.markdown(
                     f"<div style='padding:4px 0 7px;border-bottom:1px solid #ECEEF1;'>"
                     f"<div style='font-size:0.64rem;color:#7A818D;font-weight:800;"
                     f"text-transform:uppercase;'>{label}</div>"
                     f"<div style='font-size:0.78rem;color:{colour};font-weight:700;"
-                    f"margin-top:2px;'>{html.escape(text)}</div></div>",
+                    f"margin-top:2px;'>{text}</div></div>",
                     unsafe_allow_html=True,
                 )
 
@@ -755,6 +776,9 @@ def _render_opportunity_table(rows: list[dict]) -> None:
         ) + "</tr>"
     )
     dash = "<span style='color:#A8A8A0;'>&mdash;</span>"
+    # Looked up when the table is drawn, never read from the scan.
+    ban_view = current_ban_list()
+    lots_table = load_lot_sizes(cache_only=True)
     body = ""
     for i, r in enumerate(rows, 1):
         tone = "bullish" if r["bias"] == "Bullish" else "bearish"
@@ -767,7 +791,9 @@ def _render_opportunity_table(rows: list[dict]) -> None:
             bias_pill(r["freshness"], "info" if r["freshness"] == "Fresh" else "muted"),
             f"<b>{r['odd']:.1f}</b>",
             dash, dash, *_opportunity_plan_cells(r["plan"]),
-            bias_pill(r["action"], act_tone),
+            "<span style='white-space:nowrap;'>"
+            + bias_pill(r["action"], act_tone)
+            + _ban_tag_for(r["symbol"], ban_view, lots_table) + "</span>",
             f"<span style='color:#6B6B63;'>{html.escape(r['reason'])}</span>",
         ]
         body += "<tr>" + "".join(
